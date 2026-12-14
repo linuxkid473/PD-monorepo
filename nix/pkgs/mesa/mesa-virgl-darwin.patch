@@ -1,0 +1,43 @@
+diff -ruN a/src/gallium/drivers/virgl/virgl_screen.c b/src/gallium/drivers/virgl/virgl_screen.c
+--- a/src/gallium/drivers/virgl/virgl_screen.c	2026-07-31 16:30:52.847347847 -0400
++++ b/src/gallium/drivers/virgl/virgl_screen.c	2026-07-31 17:16:42.992188009 -0400
+@@ -781,9 +781,16 @@
+    struct virgl_resource *vres = virgl_resource(res);
+    struct virgl_context *vctx = virgl_context(ctx);
+ 
++   /* The xlib GLX present path (xm_st.c) passes ctx==NULL when no state
++    * tracker context is current, and both virgl_flush_eq() and vctx->cbuf
++    * dereference it (softpipe tolerates a NULL ctx here). Guard those two uses
++    * only - the present itself must still happen, or nothing ever reaches the
++    * window. */
+    if (vws->flush_frontbuffer) {
+-      virgl_flush_eq(vctx, vctx, NULL);
+-      vws->flush_frontbuffer(vws, vctx->cbuf, vres->hw_res, level, layer, winsys_drawable_handle,
++      if (vctx)
++         virgl_flush_eq(vctx, vctx, NULL);
++      vws->flush_frontbuffer(vws, vctx ? vctx->cbuf : NULL, vres->hw_res, level, layer,
++                             winsys_drawable_handle,
+                              nboxes == 1 ? sub_box : NULL);
+    }
+ }
+diff -ruN a/src/mesa/state_tracker/st_manager.c b/src/mesa/state_tracker/st_manager.c
+--- a/src/mesa/state_tracker/st_manager.c	2026-07-31 16:30:52.873047864 -0400
++++ b/src/mesa/state_tracker/st_manager.c	2026-07-31 16:31:27.914498754 -0400
+@@ -940,6 +940,17 @@
+    struct gl_config mode, *mode_ptr = &mode;
+    bool no_error = false;
+ 
++   /* A frontend whose screen creation failed still reaches here with a NULL
++    * screen: sw_screen_create_named() returns NULL when the driver named by
++    * GALLIUM_DRIVER was not linked into this target, and the GLX frontend does
++    * not check before calling in. Report the failure rather than faulting on
++    * screen->context_create.
++    */
++   if (fscreen == NULL || fscreen->screen == NULL) {
++      *error = ST_CONTEXT_ERROR_NO_MEMORY;
++      return NULL;
++   }
++
+    _mesa_initialize(attribs->options.mesa_extension_override);
+ 
+    /* Create a hash table for the framebuffer interface objects

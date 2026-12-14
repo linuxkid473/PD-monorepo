@@ -1,0 +1,14 @@
+<!doctype html>
+<!-- render.html: a preview of the PureDarwin desktop pictures, opened at 2560x1600 per picture with ?NAME -->
+<!-- Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause -->
+<!-- The gradients are in gradients.js, render.py renders the same ones into the JPGs the build installs -->
+<html><head><meta charset="utf-8"><style>
+html, body { margin: 0; width: 100%; height: 100%; }
+</style><script src="gradients.js"></script></head>
+<body><script>
+const stops = s => s.map(([c, p]) => `${c} ${p}%`).join(", ");
+const layer = l => l.radial
+  ? `radial-gradient(${l.radial[0]}% ${l.radial[1]}% at ${l.at[0]}% ${l.at[1]}%, ${stops(l.stops)})`
+  : `linear-gradient(${l.linear}deg, ${stops(l.stops)})`;
+document.body.style.background = (PD_GRADIENTS[location.search.slice(1)] || []).map(layer).join(", ");
+</script></body></html>

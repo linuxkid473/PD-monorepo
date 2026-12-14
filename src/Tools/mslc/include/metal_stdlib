@@ -1,0 +1,1408 @@
+// metal_stdlib - metal_stdlib for mslc, written from the public Metal Shading Language spec
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// metal_stdlib for mslc: PD's own, written from the public Metal Shading Language Specification.
+// clang parses MSL as C++ for OpenCL; calls to air.* are declared by name and become AIR intrinsics
+#ifndef PD_METAL_STDLIB
+#define PD_METAL_STDLIB
+
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#pragma clang diagnostic ignored "-Wduplicate-decl-specifier"
+
+// address spaces: constant is __generic so copies and references from it work (OpenCL keeps __constant out of
+// __generic); airify moves constant buffers and program scope constants to AIR's space 2
+#define device __global
+#define constant __generic __attribute__((msl_constant))
+#define threadgroup __local __attribute__((msl_threadgroup))
+#define thread __private
+#define vertex __attribute__((msl_vertex))
+#define fragment __attribute__((msl_fragment))
+#define kernel __attribute__((msl_kernel))
+// an OpenCL access qualifier keyword otherwise
+#define read_write __pd_read_write
+
+// the spec's float math constants
+#define M_E_F        2.71828182845904523536f
+#define M_LOG2E_F    1.44269504088896340736f
+#define M_LOG10E_F   0.434294481903251827651f
+#define M_LN2_F      0.693147180559945309417f
+#define M_LN10_F     2.30258509299404568402f
+#define M_PI_F       3.14159265358979323846f
+#define M_PI_2_F     1.57079632679489661923f
+#define M_PI_4_F     0.785398163397448309616f
+#define M_1_PI_F     0.318309886183790671538f
+#define M_2_PI_F     0.636619772367581343076f
+#define M_2_SQRTPI_F 1.12837916709551257390f
+#define M_SQRT2_F    1.41421356237309504880f
+#define M_SQRT1_2_F  0.707106781186547524401f
+
+typedef unsigned char uchar;
+typedef unsigned short ushort;
+typedef unsigned int uint;
+typedef unsigned long ulong;
+typedef __SIZE_TYPE__ size_t;
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long int64_t;
+typedef unsigned long uint64_t;
+typedef __PTRDIFF_TYPE__ ptrdiff_t;
+
+#define PD_VEC(T)                                                                                                   \
+  typedef T T##2 __attribute__((ext_vector_type(2)));                                                               \
+  typedef T T##3 __attribute__((ext_vector_type(3)));                                                               \
+  typedef T T##4 __attribute__((ext_vector_type(4)));
+
+PD_VEC(float)
+PD_VEC(half)
+PD_VEC(int)
+PD_VEC(uint)
+PD_VEC(short)
+PD_VEC(ushort)
+PD_VEC(char)
+PD_VEC(uchar)
+PD_VEC(long)
+PD_VEC(ulong)
+// OpenCL has no bool vectors and its vector compares give 0/-1 integer lanes: boolN stand in as intN masks,
+// any/all/select test lanes for nonzero
+typedef int bool2 __attribute__((ext_vector_type(2)));
+typedef int bool3 __attribute__((ext_vector_type(3)));
+typedef int bool4 __attribute__((ext_vector_type(4)));
+
+namespace metal {
+
+template <class T, int N> using vec = T __attribute__((ext_vector_type(N)));
+
+// element type and lane count (0 for scalars)
+template <class T> struct __pd_info {
+  typedef T elem;
+  static constexpr int lanes = 0;
+};
+template <class T, int N> struct __pd_info<T __attribute__((ext_vector_type(N)))> {
+  typedef T elem;
+  static constexpr int lanes = N;
+};
+
+template <class A, class B> struct is_same {
+  static constexpr bool value = false;
+};
+template <class A> struct is_same<A, A> {
+  static constexpr bool value = true;
+};
+
+// <metal_type_traits> from the spec: scalar and vector type queries
+template <class T, T v> struct integral_constant {
+  static constexpr T value = v;
+  typedef T value_type;
+  typedef integral_constant type;
+  constexpr operator value_type() const { return value; }
+};
+typedef integral_constant<bool, true> true_type;
+typedef integral_constant<bool, false> false_type;
+template <bool B, class T = void> struct enable_if {};
+template <class T> struct enable_if<true, T> { typedef T type; };
+template <bool B, class T = void> using enable_if_t = typename enable_if<B, T>::type;
+template <bool B, class T, class F> struct conditional { typedef T type; };
+template <class T, class F> struct conditional<false, T, F> { typedef F type; };
+template <bool B, class T, class F> using conditional_t = typename conditional<B, T, F>::type;
+template <class T> struct remove_const { typedef T type; };
+template <class T> struct remove_const<const T> { typedef T type; };
+template <class T> struct remove_volatile { typedef T type; };
+template <class T> struct remove_volatile<volatile T> { typedef T type; };
+template <class T> struct remove_cv { typedef typename remove_volatile<typename remove_const<T>::type>::type type; };
+template <class T> using remove_cv_t = typename remove_cv<T>::type;
+template <class A, class B> constexpr bool is_same_v = is_same<A, B>::value;
+template <class T> struct is_vector : integral_constant<bool, (__pd_info<T>::lanes > 0)> {};
+template <class T> struct vec_elements : integral_constant<int, (__pd_info<T>::lanes > 0 ? __pd_info<T>::lanes : 1)> {};
+template <class T> struct make_scalar { typedef typename __pd_info<T>::elem type; };
+template <class T> using __pd_scalar = typename remove_cv<typename __pd_info<typename remove_cv<T>::type>::elem>::type;
+template <class T> struct __pd_int : false_type {};
+#define PD_TRAIT(T, U) template <> struct __pd_int<T> : true_type { typedef U sign; };
+PD_TRAIT(bool, bool) PD_TRAIT(char, char) PD_TRAIT(signed char, signed char) PD_TRAIT(unsigned char, signed char)
+PD_TRAIT(short, short) PD_TRAIT(ushort, short) PD_TRAIT(int, int) PD_TRAIT(uint, int) PD_TRAIT(long, long)
+PD_TRAIT(ulong, long)
+#undef PD_TRAIT
+template <class T> struct is_integral : __pd_int<__pd_scalar<T>> {};
+template <class T> struct is_floating_point
+    : integral_constant<bool, is_same<__pd_scalar<T>, float>::value || is_same<__pd_scalar<T>, half>::value> {};
+template <class T> struct is_arithmetic : integral_constant<bool, is_integral<T>::value || is_floating_point<T>::value> {};
+template <class T> struct is_scalar : integral_constant<bool, is_arithmetic<T>::value && !is_vector<T>::value> {};
+template <class T> struct is_signed
+    : integral_constant<bool, is_arithmetic<T>::value && (__pd_scalar<T>)(-1) < (__pd_scalar<T>)0> {};
+template <class T> struct is_unsigned
+    : integral_constant<bool, is_integral<T>::value && !is_same<__pd_scalar<T>, bool>::value && !is_signed<T>::value> {};
+template <class T> constexpr bool is_integral_v = is_integral<T>::value;
+template <class T> constexpr bool is_floating_point_v = is_floating_point<T>::value;
+template <class T> constexpr bool is_signed_v = is_signed<T>::value;
+template <class T> constexpr bool is_unsigned_v = is_unsigned<T>::value;
+template <class T> constexpr bool is_scalar_v = is_scalar<T>::value;
+template <class T> constexpr bool is_vector_v = is_vector<T>::value;
+
+template <class V, class A> inline void __pd_put(__private V &v, __private int &i, A a) {
+  typedef typename __pd_info<V>::elem E;
+
+  if constexpr (__pd_info<A>::lanes == 0)
+    v[i++] = (E)a;
+  else {
+    for (int j = 0; j < __pd_info<A>::lanes; j++) {
+      v[i++] = (E)a[j];
+    }
+  }
+}
+
+template <class A> inline A __pd_one(A a) {
+  return a;
+}
+
+template <class... A> struct __pd_first_lanes {
+  static constexpr int value = -1;
+  static constexpr bool is_class = false;
+};
+template <class A> struct __pd_first_lanes<A> {
+  static constexpr int value = __pd_info<A>::lanes;
+  static constexpr bool is_class = __is_class(A);
+};
+
+// T(...) for a vector type T: splat, conversion or concatenation, as MSL's vector constructors
+template <class V, class... A> inline V __pd_make(A... a) {
+  typedef typename __pd_info<V>::elem E;
+
+  if constexpr (sizeof...(A) == 0)
+    return (V)(E)0;
+  else if constexpr (__pd_first_lanes<A...>::is_class)
+    return (V)__pd_one(a...);
+  else if constexpr (__pd_first_lanes<A...>::value == 0)
+    return (V)(E)__pd_one(a...);
+  else if constexpr (__pd_first_lanes<A...>::value == __pd_info<V>::lanes)
+    return __builtin_convertvector(__pd_one(a...), V);
+  else {
+    V v;
+    int i = 0;
+    (__pd_put(v, i, a), ...);
+    return v;
+  }
+}
+
+// a scalar operand mslc.sh wrapped: converted to the vector's element type, as MSL does
+template <class U> struct __pd_swt {
+  U v;
+};
+template <class U> inline __pd_swt<U> __pd_sw(U u) {
+  return __pd_swt<U>{ u };
+}
+template <class V> using __pd_vec_elem = typename enable_if<(__pd_info<V>::lanes > 0), typename __pd_info<V>::elem>::type;
+#define PD_SWOP(op)                                                                                                 \
+  template <class V, class U> inline V operator op(V a, __pd_swt<U> b) {                                            \
+    return a op (__pd_vec_elem<V>)b.v;                                                                              \
+  }                                                                                                                 \
+  template <class V, class U> inline V operator op(__pd_swt<U> a, V b) {                                            \
+    return (__pd_vec_elem<V>)a.v op b;                                                                              \
+  }                                                                                                                 \
+  template <class V, class U> inline __private V &operator op##=(__private V &a, __pd_swt<U> b) {                   \
+    return a = a op (__pd_vec_elem<V>)b.v;                                                                          \
+  }
+PD_SWOP(+) PD_SWOP(-) PD_SWOP(*) PD_SWOP(/) PD_SWOP(%) PD_SWOP(&) PD_SWOP(|) PD_SWOP(^)
+#undef PD_SWOP
+
+template <class T, class U> inline T as_type(U u) {
+  return __builtin_bit_cast(T, u);
+}
+
+// math: metal:: and metal::fast:: use AIR's fast variants (fast math is Metal's default), precise:: the
+// exact ones
+#define PD_ATTR __attribute__((const, nothrow))
+#define PD_F1(n, a)                                                                                                 \
+  PD_ATTR float n(float) __asm__("air." a ".f32");                                                                  \
+  PD_ATTR float2 n(float2) __asm__("air." a ".v2f32");                                                              \
+  PD_ATTR float3 n(float3) __asm__("air." a ".v3f32");                                                              \
+  PD_ATTR float4 n(float4) __asm__("air." a ".v4f32");                                                              \
+  PD_ATTR half n(half) __asm__("air." a ".f16");                                                                    \
+  PD_ATTR half2 n(half2) __asm__("air." a ".v2f16");                                                                \
+  PD_ATTR half3 n(half3) __asm__("air." a ".v3f16");                                                                \
+  PD_ATTR half4 n(half4) __asm__("air." a ".v4f16");
+#define PD_F2(n, a)                                                                                                 \
+  PD_ATTR float n(float, float) __asm__("air." a ".f32");                                                           \
+  PD_ATTR float2 n(float2, float2) __asm__("air." a ".v2f32");                                                      \
+  PD_ATTR float3 n(float3, float3) __asm__("air." a ".v3f32");                                                      \
+  PD_ATTR float4 n(float4, float4) __asm__("air." a ".v4f32");                                                       \
+  PD_ATTR half n(half, half) __asm__("air." a ".f16");                                                              \
+  PD_ATTR half2 n(half2, half2) __asm__("air." a ".v2f16");                                                         \
+  PD_ATTR half3 n(half3, half3) __asm__("air." a ".v3f16");                                                         \
+  PD_ATTR half4 n(half4, half4) __asm__("air." a ".v4f16");
+#define PD_F3(n, a)                                                                                                 \
+  PD_ATTR float n(float, float, float) __asm__("air." a ".f32");                                                    \
+  PD_ATTR float2 n(float2, float2, float2) __asm__("air." a ".v2f32");                                              \
+  PD_ATTR float3 n(float3, float3, float3) __asm__("air." a ".v3f32");                                              \
+  PD_ATTR float4 n(float4, float4, float4) __asm__("air." a ".v4f32");                                              \
+  PD_ATTR half n(half, half, half) __asm__("air." a ".f16");                                                        \
+  PD_ATTR half2 n(half2, half2, half2) __asm__("air." a ".v2f16");                                                  \
+  PD_ATTR half3 n(half3, half3, half3) __asm__("air." a ".v3f16");                                                  \
+  PD_ATTR half4 n(half4, half4, half4) __asm__("air." a ".v4f16");
+
+// each function three times: fast::, precise:: and metal:: (= fast)
+#define PD_M1(n, a)                                                                                                 \
+  namespace fast {                                                                                                  \
+  PD_F1(n, "fast_" a)                                                                                               \
+  }                                                                                                                 \
+  namespace precise {                                                                                               \
+  PD_F1(n, a)                                                                                                       \
+  }                                                                                                                 \
+  PD_F1(n, "fast_" a)
+#define PD_M2(n, a)                                                                                                 \
+  namespace fast {                                                                                                  \
+  PD_F2(n, "fast_" a)                                                                                               \
+  }                                                                                                                 \
+  namespace precise {                                                                                               \
+  PD_F2(n, a)                                                                                                       \
+  }                                                                                                                 \
+  PD_F2(n, "fast_" a)
+#define PD_M3(n, a)                                                                                                 \
+  namespace fast {                                                                                                  \
+  PD_F3(n, "fast_" a)                                                                                               \
+  }                                                                                                                 \
+  namespace precise {                                                                                               \
+  PD_F3(n, a)                                                                                                       \
+  }                                                                                                                 \
+  PD_F3(n, "fast_" a)
+
+PD_M1(sqrt, "sqrt")
+PD_M1(rsqrt, "rsqrt")
+PD_M1(fabs, "fabs")
+PD_M1(abs, "fabs")
+PD_M1(floor, "floor")
+PD_M1(ceil, "ceil")
+PD_M1(trunc, "trunc")
+PD_M1(round, "round")
+PD_M1(rint, "rint")
+PD_M1(fract, "fract")
+PD_M1(sin, "sin")
+PD_M1(cos, "cos")
+PD_M1(tan, "tan")
+PD_M1(asin, "asin")
+PD_M1(acos, "acos")
+PD_M1(atan, "atan")
+PD_M1(sinh, "sinh")
+PD_M1(cosh, "cosh")
+PD_M1(tanh, "tanh")
+PD_M1(exp, "exp")
+PD_M1(exp2, "exp2")
+PD_M1(exp10, "exp10")
+PD_M1(log, "log")
+PD_M1(log2, "log2")
+PD_M1(log10, "log10")
+PD_M1(saturate, "saturate")
+PD_M1(sign, "sign")
+PD_M2(pow, "pow")
+PD_M2(powr, "powr")
+PD_M2(fmin, "fmin")
+PD_M2(fmax, "fmax")
+PD_M2(min, "fmin")
+PD_M2(max, "fmax")
+PD_M2(atan2, "atan2")
+PD_M2(fmod, "fmod")
+PD_M2(step, "step")
+PD_M3(clamp, "clamp")
+namespace fast {
+PD_F3(mix, "mix")
+}
+namespace precise {
+PD_F3(mix, "mix")
+}
+PD_F3(mix, "mix")
+PD_M3(smoothstep, "smoothstep")
+PD_F3(fma, "fma")
+
+// integer min, max, clamp and abs: air.<op>.<s|u>.<type>
+#define PD_I2(n, s, T, t)                                                                                           \
+  PD_ATTR T n(T, T) __asm__("air." #n "." s "." t);                                                                 \
+  PD_ATTR T##2 n(T##2, T##2) __asm__("air." #n "." s ".v2" t);                                                      \
+  PD_ATTR T##3 n(T##3, T##3) __asm__("air." #n "." s ".v3" t);                                                      \
+  PD_ATTR T##4 n(T##4, T##4) __asm__("air." #n "." s ".v4" t);
+#define PD_I3(n, s, T, t)                                                                                           \
+  PD_ATTR T n(T, T, T) __asm__("air." #n "." s "." t);                                                              \
+  PD_ATTR T##2 n(T##2, T##2, T##2) __asm__("air." #n "." s ".v2" t);                                                \
+  PD_ATTR T##3 n(T##3, T##3, T##3) __asm__("air." #n "." s ".v3" t);                                                \
+  PD_ATTR T##4 n(T##4, T##4, T##4) __asm__("air." #n "." s ".v4" t);
+#define PD_I1(n, s, T, t)                                                                                           \
+  PD_ATTR T n(T) __asm__("air." #n "." s "." t);                                                                    \
+  PD_ATTR T##2 n(T##2) __asm__("air." #n "." s ".v2" t);                                                            \
+  PD_ATTR T##3 n(T##3) __asm__("air." #n "." s ".v3" t);                                                            \
+  PD_ATTR T##4 n(T##4) __asm__("air." #n "." s ".v4" t);
+#define PD_INTS(T, s, t)                                                                                            \
+  PD_I2(min, s, T, t)                                                                                               \
+  PD_I2(max, s, T, t)                                                                                               \
+  PD_I3(clamp, s, T, t)
+
+PD_INTS(int, "s", "i32")
+PD_INTS(uint, "u", "i32")
+PD_INTS(short, "s", "i16")
+PD_INTS(ushort, "u", "i16")
+// ldexp(x, k) = x * 2^k, with k an integer (or integer vector) as MSL has it
+#define PD_LDEXP(T, I, V)                                                                                           \
+  inline V ldexp(V x, I k) {                                                                                        \
+    return x * precise::exp2(__builtin_convertvector(k, V));                                                        \
+  }
+inline float ldexp(float x, int k) {
+  return x * precise::exp2((float)k);
+}
+inline half ldexp(half x, int k) {
+  return x * precise::exp2((half)k);
+}
+PD_LDEXP(float, int2, float2)
+PD_LDEXP(float, int3, float3)
+PD_LDEXP(float, int4, float4)
+PD_LDEXP(half, int2, half2)
+PD_LDEXP(half, int3, half3)
+PD_LDEXP(half, int4, half4)
+
+PD_I1(abs, "s", int, "i32")
+PD_I1(abs, "s", short, "i16")
+
+// dot and the derivatives have no fast variant
+#define PD_DOT(T, t)                                                                                                \
+  PD_ATTR T dot(T##2, T##2) __asm__("air.dot.v2" t);                                                                \
+  PD_ATTR T dot(T##3, T##3) __asm__("air.dot.v3" t);                                                                \
+  PD_ATTR T dot(T##4, T##4) __asm__("air.dot.v4" t);
+PD_DOT(float, "f32")
+PD_DOT(half, "f16")
+
+#define PD_DERIV __attribute__((convergent, const, nothrow))
+#define PD_D(n)                                                                                                     \
+  PD_DERIV float n(float) __asm__("air." #n ".f32");                                                                \
+  PD_DERIV float2 n(float2) __asm__("air." #n ".v2f32");                                                            \
+  PD_DERIV float3 n(float3) __asm__("air." #n ".v3f32");                                                            \
+  PD_DERIV float4 n(float4) __asm__("air." #n ".v4f32");                                                            \
+  PD_DERIV half n(half) __asm__("air." #n ".f16");                                                                  \
+  PD_DERIV half2 n(half2) __asm__("air." #n ".v2f16");                                                              \
+  PD_DERIV half3 n(half3) __asm__("air." #n ".v3f16");                                                              \
+  PD_DERIV half4 n(half4) __asm__("air." #n ".v4f16");
+PD_D(dfdx)
+PD_D(dfdy)
+PD_D(fwidth)
+
+// geometric functions in plain arithmetic, as the AIR reference does
+template <class V> inline V cross(V a, V b) {
+  return a.yzx * b.zxy - a.zxy * b.yzx;
+}
+template <class V> inline typename __pd_info<V>::elem length(V v) {
+  return sqrt(dot(v, v));
+}
+template <class V> inline typename __pd_info<V>::elem length_squared(V v) {
+  return dot(v, v);
+}
+template <class V> inline typename __pd_info<V>::elem distance(V a, V b) {
+  return length(a - b);
+}
+template <class V> inline V normalize(V v) {
+  return v * rsqrt(dot(v, v));
+}
+template <class V> inline V reflect(V i, V n) {
+  return i - 2 * dot(n, i) * n;
+}
+template <class V> inline V faceforward(V n, V i, V nref) {
+  return dot(nref, i) < 0 ? n : -n;
+}
+namespace fast {
+using metal::cross;
+using metal::distance;
+using metal::length;
+using metal::normalize;
+}
+namespace precise {
+template <class V> inline V normalize(V v) {
+  return v / sqrt(dot(v, v));
+}
+template <class V> inline typename __pd_info<V>::elem length(V v) {
+  return sqrt(dot(v, v));
+}
+}
+
+template <class T> inline T select(T a, T b, bool c) {
+  return c ? b : a;
+}
+template <class T, int N> inline vec<T, N> select(vec<T, N> a, vec<T, N> b, vec<int, N> c) {
+  vec<T, N> r;
+  for (int i = 0; i < N; i++) {
+    r[i] = c[i] ? b[i] : a[i];
+  }
+  return r;
+}
+template <int N> inline bool any(vec<int, N> c) {
+  for (int i = 0; i < N; i++) {
+    if (c[i])
+      return true;
+  }
+  return false;
+}
+template <int N> inline bool all(vec<int, N> c) {
+  for (int i = 0; i < N; i++) {
+    if (!c[i])
+      return false;
+  }
+  return true;
+}
+inline bool any(bool c) {
+  return c;
+}
+inline bool all(bool c) {
+  return c;
+}
+
+// packed vectors: element aligned, converted to and from the vector types
+template <class T, int N> struct packed_vec {
+  T e[N];
+
+  packed_vec() = default;
+  packed_vec(vec<T, N> v) {
+    for (int i = 0; i < N; i++) {
+      e[i] = v[i];
+    }
+  }
+  operator vec<T, N>() const {
+    vec<T, N> v;
+    for (int i = 0; i < N; i++) {
+      v[i] = e[i];
+    }
+    return v;
+  }
+  T &operator[](int i) {
+    return e[i];
+  }
+  const T &operator[](int i) const {
+    return e[i];
+  }
+};
+#define PD_PACKED(T)                                                                                                \
+  typedef packed_vec<T, 2> packed_##T##2;                                                                           \
+  typedef packed_vec<T, 3> packed_##T##3;                                                                           \
+  typedef packed_vec<T, 4> packed_##T##4;
+PD_PACKED(float)
+PD_PACKED(half)
+PD_PACKED(int)
+PD_PACKED(uint)
+
+// metal::array: a fixed array with bounds-free indexing
+template <class T, size_t N> struct array {
+  T e[N ? N : 1];
+
+  T &operator[](size_t i) {
+    return e[i];
+  }
+  const T &operator[](size_t i) const {
+    return e[i];
+  }
+  constexpr size_t size() const {
+    return N;
+  }
+};
+
+// matrices: C columns of R rows, column major
+template <class T, int C, int R> struct matrix {
+  vec<T, R> columns[C];
+
+  matrix() = default;
+  explicit matrix(T d) {
+    for (int c = 0; c < C; c++) {
+      columns[c] = (vec<T, R>)(T)0;
+      if (c < R)
+        columns[c][c] = d;
+    }
+  }
+  matrix(vec<T, R> c0, vec<T, R> c1) : columns{ c0, c1 } {}
+  matrix(vec<T, R> c0, vec<T, R> c1, vec<T, R> c2) : columns{ c0, c1, c2 } {}
+  matrix(vec<T, R> c0, vec<T, R> c1, vec<T, R> c2, vec<T, R> c3) : columns{ c0, c1, c2, c3 } {}
+
+  vec<T, R> &operator[](int i) {
+    return columns[i];
+  }
+  const vec<T, R> &operator[](int i) const {
+    return columns[i];
+  }
+};
+
+template <class T, int C, int R> inline vec<T, R> operator*(const matrix<T, C, R> &m, vec<T, C> v) {
+  vec<T, R> r = m.columns[0] * v[0];
+  for (int c = 1; c < C; c++) {
+    r += m.columns[c] * v[c];
+  }
+  return r;
+}
+template <class T, int C, int R> inline vec<T, C> operator*(vec<T, R> v, const matrix<T, C, R> &m) {
+  vec<T, C> r;
+  for (int c = 0; c < C; c++) {
+    r[c] = dot(v, m.columns[c]);
+  }
+  return r;
+}
+template <class T, int K, int C, int R>
+inline matrix<T, C, R> operator*(const matrix<T, K, R> &a, const matrix<T, C, K> &b) {
+  matrix<T, C, R> r;
+  for (int c = 0; c < C; c++) {
+    r.columns[c] = a * b.columns[c];
+  }
+  return r;
+}
+template <class T, int C, int R> inline matrix<T, C, R> operator*(const matrix<T, C, R> &m, T s) {
+  matrix<T, C, R> r;
+  for (int c = 0; c < C; c++) {
+    r.columns[c] = m.columns[c] * s;
+  }
+  return r;
+}
+template <class T, int C, int R> inline matrix<T, C, R> operator+(const matrix<T, C, R> &a, const matrix<T, C, R> &b) {
+  matrix<T, C, R> r;
+  for (int c = 0; c < C; c++) {
+    r.columns[c] = a.columns[c] + b.columns[c];
+  }
+  return r;
+}
+template <class T, int C, int R> inline matrix<T, R, C> transpose(const matrix<T, C, R> &m) {
+  matrix<T, R, C> r;
+  for (int c = 0; c < C; c++) {
+    for (int k = 0; k < R; k++) {
+      r.columns[k][c] = m.columns[c][k];
+    }
+  }
+  return r;
+}
+
+template <class T> inline T determinant(const matrix<T, 2, 2> &m) {
+  return m.columns[0][0] * m.columns[1][1] - m.columns[1][0] * m.columns[0][1];
+}
+template <class T> inline T determinant(const matrix<T, 3, 3> &m) {
+  return m.columns[0][0] * (m.columns[1][1] * m.columns[2][2] - m.columns[2][1] * m.columns[1][2]) -
+         m.columns[1][0] * (m.columns[0][1] * m.columns[2][2] - m.columns[2][1] * m.columns[0][2]) +
+         m.columns[2][0] * (m.columns[0][1] * m.columns[1][2] - m.columns[1][1] * m.columns[0][2]);
+}
+template <class T> inline T determinant(const matrix<T, 4, 4> &m) {
+  T r = 0;
+  for (int c = 0; c < 4; c++) {
+    matrix<T, 3, 3> minor;
+    for (int k = 0, i = 0; k < 4; k++) {
+      if (k == c)
+        continue;
+      // the minor drops row 0 and column c
+      minor.columns[i][0] = m.columns[k][1];
+      minor.columns[i][1] = m.columns[k][2];
+      minor.columns[i][2] = m.columns[k][3];
+      i++;
+    }
+    T term = m.columns[c][0] * determinant(minor);
+    r += (c & 1) ? -term : term;
+  }
+  return r;
+}
+
+#define PD_MAT(T)                                                                                                   \
+  typedef matrix<T, 2, 2> T##2x2;                                                                                   \
+  typedef matrix<T, 2, 3> T##2x3;                                                                                   \
+  typedef matrix<T, 2, 4> T##2x4;                                                                                   \
+  typedef matrix<T, 3, 2> T##3x2;                                                                                   \
+  typedef matrix<T, 3, 3> T##3x3;                                                                                   \
+  typedef matrix<T, 3, 4> T##3x4;                                                                                   \
+  typedef matrix<T, 4, 2> T##4x2;                                                                                   \
+  typedef matrix<T, 4, 3> T##4x3;                                                                                   \
+  typedef matrix<T, 4, 4> T##4x4;
+PD_MAT(float)
+PD_MAT(half)
+
+// synchronization
+enum class mem_flags : uint { mem_none = 0, mem_device = 1, mem_threadgroup = 2, mem_texture = 4 };
+inline mem_flags operator|(mem_flags a, mem_flags b) {
+  return (mem_flags)((uint)a | (uint)b);
+}
+__attribute__((convergent, nothrow)) void __pd_wg_barrier(uint, uint) __asm__("air.wg.barrier");
+__attribute__((convergent, nothrow)) void __pd_simd_barrier(uint, uint) __asm__("air.simdgroup.barrier");
+inline void threadgroup_barrier(mem_flags f) {
+  __pd_wg_barrier((uint)f, 1);
+}
+inline void simdgroup_barrier(mem_flags f) {
+  __pd_simd_barrier((uint)f, 1);
+}
+
+__attribute__((nothrow)) void discard_fragment() __asm__("air.discard_fragment");
+
+// simdgroup reductions and votes
+#define PD_SIMD_RED(n)                                                                                              \
+  __attribute__((convergent, nothrow)) uint n(uint) __asm__("air." #n ".u.i32");                                    \
+  __attribute__((convergent, nothrow)) int n(int) __asm__("air." #n ".s.i32");                                      \
+  __attribute__((convergent, nothrow)) float n(float) __asm__("air." #n ".f32");
+PD_SIMD_RED(simd_sum)
+PD_SIMD_RED(simd_product)
+PD_SIMD_RED(simd_min)
+PD_SIMD_RED(simd_max)
+PD_SIMD_RED(simd_broadcast_first)
+__attribute__((convergent, nothrow)) bool simd_is_first() __asm__("air.simd_is_first");
+__attribute__((convergent, nothrow)) bool simd_all(bool) __asm__("air.simd_all");
+__attribute__((convergent, nothrow)) bool simd_any(bool) __asm__("air.simd_any");
+
+// atomics: air.atomic.<global|local>.<op>.<s|u>.i32(ptr, value, order, scope, volatile)
+enum memory_order { memory_order_relaxed = 0 };
+// atomic_int and atomic_uint are clang's OpenCL _Atomic types, same layout
+
+#define PD_ATOMIC(fn, op)                                                                                               \
+  __attribute__((nothrow)) uint __pd_atomic_g_##fn##_u(__global uint *, uint, int, int, bool) __asm__(             \
+      "air.atomic.global." op ".u.i32");                                                                           \
+  __attribute__((nothrow)) int __pd_atomic_g_##fn##_s(__global int *, int, int, int, bool) __asm__(                \
+      "air.atomic.global." op ".s.i32");                                                                           \
+  __attribute__((nothrow)) uint __pd_atomic_l_##fn##_u(__local uint *, uint, int, int, bool) __asm__(              \
+      "air.atomic.local." op ".u.i32");                                                                            \
+  __attribute__((nothrow)) int __pd_atomic_l_##fn##_s(__local int *, int, int, int, bool) __asm__(                 \
+      "air.atomic.local." op ".s.i32");                                                                            \
+  inline uint atomic_##fn##_explicit(device atomic_uint *a, uint v, memory_order o) {                        \
+    return __pd_atomic_g_##fn##_u((__global uint *)a, v, o, 2, true);                                        \
+  }                                                                                                                 \
+  inline int atomic_##fn##_explicit(device atomic_int *a, int v, memory_order o) {                           \
+    return __pd_atomic_g_##fn##_s((__global int *)a, v, o, 2, true);                                         \
+  }                                                                                                                 \
+  inline uint atomic_##fn##_explicit(__local atomic_uint *a, uint v, memory_order o) {                       \
+    return __pd_atomic_l_##fn##_u((__local uint *)a, v, o, 1, true);                                         \
+  }                                                                                                                 \
+  inline int atomic_##fn##_explicit(__local atomic_int *a, int v, memory_order o) {                          \
+    return __pd_atomic_l_##fn##_s((__local int *)a, v, o, 1, true);                                          \
+  }
+PD_ATOMIC(fetch_add, "add")
+PD_ATOMIC(fetch_sub, "sub")
+PD_ATOMIC(fetch_min, "min")
+PD_ATOMIC(fetch_max, "max")
+PD_ATOMIC(fetch_and, "and")
+PD_ATOMIC(fetch_or, "or")
+PD_ATOMIC(fetch_xor, "xor")
+
+// textures and samplers: opaque handles in device (textures) and constant (samplers) memory
+enum class access { sample, read, write, read_write };
+struct _texture_2d_t;
+struct _sampler_t;
+
+// constexpr sampler arguments, valued as the fields of AIR's 64 bit sampler state they set. The layout is read
+// from Apple's metal output (Xcode 26) for samplers with each argument: addresses at 0, 3, 6, mag, min and mip
+// filters at 9, 11, 13, coord at 15, compare at 16, anisotropy - 1 at 20, lod clamp halves at 24 and 40, border
+// colour at 56. clamp_to_border is address 0 with its border colour, transparent black is clamp_to_zero
+enum class coord { normalized = 0, pixel = 1 };
+enum class address { clamp_to_zero = 0, clamp_to_edge = 1, repeat = 2, mirrored_repeat = 3, clamp_to_border = 0 };
+enum class s_address { clamp_to_zero = 0, clamp_to_edge = 1, repeat = 2, mirrored_repeat = 3, clamp_to_border = 0 };
+enum class t_address { clamp_to_zero = 0, clamp_to_edge = 1, repeat = 2, mirrored_repeat = 3, clamp_to_border = 0 };
+enum class r_address { clamp_to_zero = 0, clamp_to_edge = 1, repeat = 2, mirrored_repeat = 3, clamp_to_border = 0 };
+enum class filter { nearest = 0, linear = 1 };
+enum class mag_filter { nearest = 0, linear = 1 };
+enum class min_filter { nearest = 0, linear = 1 };
+enum class mip_filter { none = 0, nearest = 1, linear = 2 };
+enum class compare_func {
+  none = 8, less = 1, less_equal = 2, greater = 3, greater_equal = 4, equal = 5, not_equal = 6, always = 7, never = 8
+};
+enum class border_color { transparent_black = 0, opaque_black = 1, opaque_white = 2 };
+struct max_anisotropy {
+  int value;
+  constexpr max_anisotropy(int v) : value(v) {}
+};
+struct lod_clamp {
+  float lo, hi;
+  constexpr lod_clamp(float a, float b) : lo(a), hi(b) {}
+};
+
+// the state Apple's compiler gives a constexpr sampler with no arguments: clamp_to_edge on all three axes,
+// nearest filters, no mip filter, normalized coordinates, no compare, anisotropy 1, lod clamp 0 to the half maximum
+constexpr ulong __pd_sampler_default = 0x007bff0000080049ul;
+constexpr ulong __pd_sfield(ulong s, unsigned at, unsigned bits, unsigned v) {
+  return (s & ~(((1ul << bits) - 1) << at)) | (ulong)v << at;
+}
+// a lod as a half, rounded to nearest, clamped to the half maximum as Apple's FLT_MAX default is
+constexpr unsigned __pd_lod_half(float f) {
+  if (!(f > 0.0f))
+    return 0;
+  if (f >= 65504.0f)
+    return 0x7bff;
+  uint u = __builtin_bit_cast(uint, f);
+  int e = (int)(u >> 23) - 127 + 15;
+  uint m = u & 0x7fffff;
+  // below the smallest normal half a lod is 0 for every purpose
+  if (e <= 0)
+    return 0;
+  uint h = (uint)e << 10 | m >> 13;
+  return (unsigned)(h + ((m >> 12) & 1));
+}
+constexpr ulong __pd_sapply(ulong s, coord c) { return __pd_sfield(s, 15, 1, (unsigned)c); }
+constexpr ulong __pd_sapply(ulong s, address a) {
+  return __pd_sfield(__pd_sfield(__pd_sfield(s, 0, 3, (unsigned)a), 3, 3, (unsigned)a), 6, 3, (unsigned)a);
+}
+constexpr ulong __pd_sapply(ulong s, s_address a) { return __pd_sfield(s, 0, 3, (unsigned)a); }
+constexpr ulong __pd_sapply(ulong s, t_address a) { return __pd_sfield(s, 3, 3, (unsigned)a); }
+constexpr ulong __pd_sapply(ulong s, r_address a) { return __pd_sfield(s, 6, 3, (unsigned)a); }
+constexpr ulong __pd_sapply(ulong s, filter f) { return __pd_sfield(__pd_sfield(s, 9, 2, (unsigned)f), 11, 2, (unsigned)f); }
+constexpr ulong __pd_sapply(ulong s, mag_filter f) { return __pd_sfield(s, 9, 2, (unsigned)f); }
+constexpr ulong __pd_sapply(ulong s, min_filter f) { return __pd_sfield(s, 11, 2, (unsigned)f); }
+constexpr ulong __pd_sapply(ulong s, mip_filter f) { return __pd_sfield(s, 13, 2, (unsigned)f); }
+constexpr ulong __pd_sapply(ulong s, compare_func f) { return __pd_sfield(s, 16, 4, (unsigned)f); }
+constexpr ulong __pd_sapply(ulong s, border_color b) { return __pd_sfield(s, 56, 2, (unsigned)b); }
+constexpr ulong __pd_sapply(ulong s, max_anisotropy a) {
+  return __pd_sfield(s, 20, 4, (unsigned)(a.value < 1 ? 0 : a.value > 16 ? 15 : a.value - 1));
+}
+constexpr ulong __pd_sapply(ulong s, lod_clamp l) {
+  return __pd_sfield(__pd_sfield(s, 24, 16, __pd_lod_half(l.lo)), 40, 16, __pd_lod_half(l.hi));
+}
+
+__attribute__((const, nothrow)) __constant _sampler_t *__pd_const_sampler(ulong) __asm__("pd.const_sampler");
+
+struct sampler {
+  __constant _sampler_t *__h;
+};
+
+// mslc spells constexpr sampler as constexpr __pd_csampler: the state is a constant expression, and the
+// sampler it converts to names a __air_sampler_state global, which airify makes from pd.const_sampler(state)
+struct __pd_csampler {
+  ulong __state;
+
+  template <class... A> constexpr __pd_csampler(A... a) : __state(__pd_sampler_default) {
+    ((__state = __pd_sapply(__state, a)), ...);
+  }
+  operator sampler() const {
+    return sampler{ __pd_const_sampler(__state) };
+  }
+};
+
+inline __constant _sampler_t *__pd_smp(sampler s) {
+  return s.__h;
+}
+
+struct level {
+  float lod;
+  explicit level(float l) : lod(l) {}
+};
+struct bias {
+  float value;
+  explicit bias(float b) : value(b) {}
+};
+struct gradient2d {
+  float2 dx, dy;
+  gradient2d(float2 x, float2 y) : dx(x), dy(y) {}
+};
+struct min_lod_clamp {
+  float value;
+  explicit min_lod_clamp(float v) : value(v) {}
+};
+
+// calls named pd.sret.air.* return AIR's { texel, i8 } pair: airify restores the pair
+template <class T> struct __pd_tex2d;
+#define PD_TEX2D(T, t)                                                                                              \
+  __attribute__((pure, convergent, nothrow)) vec<T, 4> __pd_sample_2d_##T(__global _texture_2d_t *,                    \
+                                                                      __constant _sampler_t *, float2, bool, int2, \
+                                                                      bool, float, float, int) __asm__(            \
+      "pd.sret.air.sample_texture_2d." t);                                                                        \
+  __attribute__((pure, nothrow)) vec<T, 4> __pd_read_2d_##T(__global _texture_2d_t *, uint2, uint, int) __asm__(        \
+      "pd.sret.air.read_texture_2d." t);                                                                          \
+  __attribute__((nothrow)) void __pd_write_2d_##T(__global _texture_2d_t *, uint2, vec<T, 4>, uint, int) __asm__(      \
+      "air.write_texture_2d." t);                                                                         \
+  template <> struct __pd_tex2d<T> {                                                                                \
+    static vec<T, 4> sample(__global _texture_2d_t *h, __constant _sampler_t *s, float2 c, int2 off, bool lod,     \
+                            float v) {                                                                              \
+      return __pd_sample_2d_##T(h, s, c, true, off, lod, v, 0.0f, 0);                                               \
+    }                                                                                                               \
+    static vec<T, 4> read(__global _texture_2d_t *h, uint2 c, uint lod, int a) {                                   \
+      return __pd_read_2d_##T(h, c, lod, a);                                                                        \
+    }                                                                                                               \
+    static void write(__global _texture_2d_t *h, uint2 c, vec<T, 4> v, uint lod, int a) {                          \
+      __pd_write_2d_##T(h, c, v, lod, a);                                                                           \
+    }                                                                                                               \
+  };
+
+// explicit gradients, Apple's shape: coordinate, dPdx, dPdy, min lod, true, offset, 0
+template <class T> struct __pd_tex2dg;
+#define PD_TEX2DG(T, t)                                                                                             \
+  __attribute__((pure, nothrow)) vec<T, 4> __pd_sample_2dg_##T(__global _texture_2d_t *, __constant _sampler_t *,     \
+                                                               float2, float2, float2, float, bool, int2, int)       \
+      __asm__("pd.sret.air.sample_texture_2d_grad." t);                                                         \
+  template <> struct __pd_tex2dg<T> {                                                                               \
+    static vec<T, 4> sample(__global _texture_2d_t *h, __constant _sampler_t *s, float2 c, float2 dx, float2 dy,   \
+                            int2 off) {                                                                             \
+      return __pd_sample_2dg_##T(h, s, c, dx, dy, 0.0f, true, off, 0);                                              \
+    }                                                                                                               \
+  };
+
+PD_TEX2DG(float, "v4f32")
+PD_TEX2DG(half, "v4f16")
+PD_TEX2DG(int, "s.v4i32")
+PD_TEX2DG(uint, "u.v4i32")
+
+PD_TEX2D(float, "v4f32")
+PD_TEX2D(half, "v4f16")
+PD_TEX2D(int, "s.v4i32")
+PD_TEX2D(uint, "u.v4i32")
+
+__attribute__((pure, nothrow)) uint __pd_width_2d(__global _texture_2d_t *, uint) __asm__("air.get_width_texture_2d");
+__attribute__((pure, nothrow)) uint __pd_height_2d(__global _texture_2d_t *, uint) __asm__("air.get_height_texture_2d");
+
+template <class T, access A = access::sample> struct texture2d {
+  __global _texture_2d_t *__h;
+
+  vec<T, 4> sample(sampler s, float2 c, int2 off = (int2)0) const {
+    return __pd_tex2d<T>::sample(__h, __pd_smp(s), c, off, false, 0.0f);
+  }
+  vec<T, 4> sample(sampler s, float2 c, level l, int2 off = (int2)0) const {
+    return __pd_tex2d<T>::sample(__h, __pd_smp(s), c, off, true, l.lod);
+  }
+  vec<T, 4> sample(sampler s, float2 c, bias b, int2 off = (int2)0) const {
+    return __pd_tex2d<T>::sample(__h, __pd_smp(s), c, off, false, b.value);
+  }
+  vec<T, 4> sample(sampler s, float2 c, gradient2d g, int2 off = (int2)0) const {
+    return __pd_tex2dg<T>::sample(__h, __pd_smp(s), c, g.dx, g.dy, off);
+  }
+  vec<T, 4> read(int2 c, uint lod = 0) const {
+    return __pd_tex2d<T>::read(__h, as_type<uint2>(c), lod, (int)A);
+  }
+  vec<T, 4> read(uint2 c, uint lod = 0) const {
+    return __pd_tex2d<T>::read(__h, c, lod, (int)A);
+  }
+  vec<T, 4> read(ushort2 c, uint lod = 0) const {
+    return __pd_tex2d<T>::read(__h, __builtin_convertvector(c, uint2), lod, (int)A);
+  }
+  void write(vec<T, 4> v, uint2 c, uint lod = 0) const {
+    __pd_tex2d<T>::write(__h, c, v, lod, (int)A);
+  }
+  void write(vec<T, 4> v, ushort2 c, uint lod = 0) const {
+    __pd_tex2d<T>::write(__h, __builtin_convertvector(c, uint2), v, lod, (int)A);
+  }
+  uint get_width(uint lod = 0) const {
+    return __pd_width_2d(__h, lod);
+  }
+  uint get_height(uint lod = 0) const {
+    return __pd_height_2d(__h, lod);
+  }
+};
+
+// 2D array textures: the slice follows the coordinate, as air2spv decodes array operands
+struct _texture_2d_array_t;
+template <class T> struct __pd_tex2da;
+#define PD_TEX2DA(T, t)                                                                                             \
+  __attribute__((pure, convergent, nothrow)) vec<T, 4> __pd_sample_2da_##T(__global _texture_2d_array_t *,            \
+                                                                       __constant _sampler_t *, float2, uint, bool, \
+                                                                       int2, bool, float, float, int) __asm__(      \
+      "pd.sret.air.sample_texture_2d_array." t);                                                                  \
+  __attribute__((pure, nothrow)) vec<T, 4> __pd_read_2da_##T(__global _texture_2d_array_t *, uint2, uint, uint, int)   \
+      __asm__("pd.sret.air.read_texture_2d_array." t);                                                            \
+  __attribute__((nothrow)) void __pd_write_2da_##T(__global _texture_2d_array_t *, uint2, uint, vec<T, 4>, uint, int) \
+      __asm__("air.write_texture_2d_array." t);                                                                   \
+  template <> struct __pd_tex2da<T> {                                                                               \
+    static vec<T, 4> sample(__global _texture_2d_array_t *h, __constant _sampler_t *s, float2 c, uint i, int2 off,  \
+                            bool lod, float v) {                                                                    \
+      return __pd_sample_2da_##T(h, s, c, i, true, off, lod, v, 0.0f, 0);                                           \
+    }                                                                                                               \
+    static vec<T, 4> read(__global _texture_2d_array_t *h, uint2 c, uint i, uint lod, int a) {                     \
+      return __pd_read_2da_##T(h, c, i, lod, a);                                                                    \
+    }                                                                                                               \
+    static void write(__global _texture_2d_array_t *h, uint2 c, uint i, vec<T, 4> v, uint lod, int a) {            \
+      __pd_write_2da_##T(h, c, i, v, lod, a);                                                                       \
+    }                                                                                                               \
+  };
+
+PD_TEX2DA(float, "v4f32")
+PD_TEX2DA(half, "v4f16")
+PD_TEX2DA(int, "s.v4i32")
+PD_TEX2DA(uint, "u.v4i32")
+
+__attribute__((pure, nothrow)) uint __pd_width_2da(__global _texture_2d_array_t *, uint) __asm__(
+    "air.get_width_texture_2d_array");
+__attribute__((pure, nothrow)) uint __pd_height_2da(__global _texture_2d_array_t *, uint) __asm__(
+    "air.get_height_texture_2d_array");
+__attribute__((pure, nothrow)) uint __pd_size_2da(__global _texture_2d_array_t *) __asm__(
+    "air.get_array_size_texture_2d_array");
+
+template <class T, access A = access::sample> struct texture2d_array {
+  __global _texture_2d_array_t *__h;
+
+  vec<T, 4> sample(sampler s, float2 c, uint i, int2 off = (int2)0) const {
+    return __pd_tex2da<T>::sample(__h, __pd_smp(s), c, i, off, false, 0.0f);
+  }
+  vec<T, 4> sample(sampler s, float2 c, uint i, level l, int2 off = (int2)0) const {
+    return __pd_tex2da<T>::sample(__h, __pd_smp(s), c, i, off, true, l.lod);
+  }
+  vec<T, 4> read(uint2 c, uint i, uint lod = 0) const {
+    return __pd_tex2da<T>::read(__h, c, i, lod, (int)A);
+  }
+  vec<T, 4> read(ushort2 c, uint i, uint lod = 0) const {
+    return __pd_tex2da<T>::read(__h, __builtin_convertvector(c, uint2), i, lod, (int)A);
+  }
+  void write(vec<T, 4> v, uint2 c, uint i, uint lod = 0) const {
+    __pd_tex2da<T>::write(__h, c, i, v, lod, (int)A);
+  }
+  void write(vec<T, 4> v, ushort2 c, uint i, uint lod = 0) const {
+    __pd_tex2da<T>::write(__h, __builtin_convertvector(c, uint2), i, v, lod, (int)A);
+  }
+  uint get_width(uint lod = 0) const {
+    return __pd_width_2da(__h, lod);
+  }
+  uint get_height(uint lod = 0) const {
+    return __pd_height_2da(__h, lod);
+  }
+  uint get_array_size() const {
+    return __pd_size_2da(__h);
+  }
+};
+
+// cube textures in Apple's shapes: sample (coordinate, lod given, lod or bias, min lod, 0), read and write by
+// texel with the face after the coordinate
+struct _texture_cube_t;
+template <class T> struct __pd_texc;
+#define PD_TEXC(T, t)                                                                                               \
+  __attribute__((pure, convergent, nothrow)) vec<T, 4> __pd_sample_cube_##T(__global _texture_cube_t *,               \
+                                                                        __constant _sampler_t *, float3, bool,     \
+                                                                        float, float, int) __asm__(                \
+      "pd.sret.air.sample_texture_cube." t);                                                                      \
+  __attribute__((pure, nothrow)) vec<T, 4> __pd_read_cube_##T(__global _texture_cube_t *, uint2, uint, uint, int)      \
+      __asm__("pd.sret.air.read_texture_cube." t);                                                                \
+  __attribute__((nothrow)) void __pd_write_cube_##T(__global _texture_cube_t *, uint2, uint, vec<T, 4>, uint, int)    \
+      __asm__("air.write_texture_cube." t);                                                                       \
+  template <> struct __pd_texc<T> {                                                                                 \
+    static vec<T, 4> sample(__global _texture_cube_t *h, __constant _sampler_t *s, float3 c, bool lod, float v) {  \
+      return __pd_sample_cube_##T(h, s, c, lod, v, 0.0f, 0);                                                        \
+    }                                                                                                               \
+    static vec<T, 4> read(__global _texture_cube_t *h, uint2 c, uint face, uint lod, int a) {                      \
+      return __pd_read_cube_##T(h, c, face, lod, a);                                                                \
+    }                                                                                                               \
+    static void write(__global _texture_cube_t *h, uint2 c, uint face, vec<T, 4> v, uint lod, int a) {             \
+      __pd_write_cube_##T(h, c, face, v, lod, a);                                                                   \
+    }                                                                                                               \
+  };
+
+PD_TEXC(float, "v4f32")
+PD_TEXC(half, "v4f16")
+PD_TEXC(int, "s.v4i32")
+PD_TEXC(uint, "u.v4i32")
+
+__attribute__((pure, nothrow)) uint __pd_width_cube(__global _texture_cube_t *, uint) __asm__(
+    "air.get_width_texture_cube");
+__attribute__((pure, nothrow)) uint __pd_height_cube(__global _texture_cube_t *, uint) __asm__(
+    "air.get_height_texture_cube");
+
+template <class T, access A = access::sample> struct texturecube {
+  __global _texture_cube_t *__h;
+
+  vec<T, 4> sample(sampler s, float3 c) const {
+    return __pd_texc<T>::sample(__h, __pd_smp(s), c, false, 0.0f);
+  }
+  vec<T, 4> sample(sampler s, float3 c, level l) const {
+    return __pd_texc<T>::sample(__h, __pd_smp(s), c, true, l.lod);
+  }
+  vec<T, 4> sample(sampler s, float3 c, bias b) const {
+    return __pd_texc<T>::sample(__h, __pd_smp(s), c, false, b.value);
+  }
+  vec<T, 4> read(uint2 c, uint face, uint lod = 0) const {
+    return __pd_texc<T>::read(__h, c, face, lod, (int)A);
+  }
+  vec<T, 4> read(ushort2 c, uint face, uint lod = 0) const {
+    return __pd_texc<T>::read(__h, __builtin_convertvector(c, uint2), face, lod, (int)A);
+  }
+  void write(vec<T, 4> v, uint2 c, uint face, uint lod = 0) const {
+    __pd_texc<T>::write(__h, c, face, v, lod, (int)A);
+  }
+  void write(vec<T, 4> v, ushort2 c, uint face, uint lod = 0) const {
+    __pd_texc<T>::write(__h, __builtin_convertvector(c, uint2), face, v, lod, (int)A);
+  }
+  uint get_width(uint lod = 0) const {
+    return __pd_width_cube(__h, lod);
+  }
+  uint get_height(uint lod = 0) const {
+    return __pd_height_cube(__h, lod);
+  }
+};
+
+// texel buffers in Apple's shapes: read (index, access), write (index, colour, access), get_width
+struct _texture_buffer_t;
+template <class T> struct __pd_texb;
+#define PD_TEXB(T, t)                                                                                               \
+  __attribute__((pure, nothrow)) vec<T, 4> __pd_read_buf_##T(__global _texture_buffer_t *, uint, int) __asm__(        \
+      "pd.sret.air.read_texture_buffer_1d." t);                                                                   \
+  __attribute__((nothrow)) void __pd_write_buf_##T(__global _texture_buffer_t *, uint, vec<T, 4>, int) __asm__(       \
+      "air.write_texture_buffer_1d." t);                                                                          \
+  template <> struct __pd_texb<T> {                                                                                 \
+    static vec<T, 4> read(__global _texture_buffer_t *h, uint c, int a) {                                          \
+      return __pd_read_buf_##T(h, c, a);                                                                            \
+    }                                                                                                               \
+    static void write(__global _texture_buffer_t *h, uint c, vec<T, 4> v, int a) {                                 \
+      __pd_write_buf_##T(h, c, v, a);                                                                               \
+    }                                                                                                               \
+  };
+
+PD_TEXB(float, "v4f32")
+PD_TEXB(half, "v4f16")
+PD_TEXB(int, "s.v4i32")
+PD_TEXB(uint, "u.v4i32")
+
+__attribute__((pure, nothrow)) uint __pd_width_buf(__global _texture_buffer_t *) __asm__(
+    "air.get_width_texture_buffer_1d");
+
+template <class T, access A = access::read> struct texture_buffer {
+  __global _texture_buffer_t *__h;
+
+  vec<T, 4> read(uint c) const {
+    return __pd_texb<T>::read(__h, c, (int)A);
+  }
+  void write(vec<T, 4> v, uint c) const {
+    __pd_texb<T>::write(__h, c, v, (int)A);
+  }
+  uint get_width() const {
+    return __pd_width_buf(__h);
+  }
+};
+
+// multisampled textures in Apple's shapes (read: coordinate, sample, access). air2spv has no multisampled images
+// yet, so these functions do not run
+struct _texture_2d_ms_t;
+struct _texture_2d_ms_array_t;
+template <class T> struct __pd_tex2dms;
+#define PD_TEX2DMS(T, t)                                                                                            \
+  __attribute__((pure, nothrow)) vec<T, 4> __pd_read_2dms_##T(__global _texture_2d_ms_t *, uint2, uint, int) __asm__(  \
+      "pd.sret.air.read_texture_2d_ms." t);                                                                       \
+  __attribute__((pure, nothrow)) vec<T, 4> __pd_read_2dmsa_##T(__global _texture_2d_ms_array_t *, uint2, uint, uint,   \
+                                                               int) __asm__("pd.sret.air.read_texture_2d_ms_array." t); \
+  template <> struct __pd_tex2dms<T> {                                                                              \
+    static vec<T, 4> read(__global _texture_2d_ms_t *h, uint2 c, uint smp, int a) {                                \
+      return __pd_read_2dms_##T(h, c, smp, a);                                                                      \
+    }                                                                                                               \
+    static vec<T, 4> read(__global _texture_2d_ms_array_t *h, uint2 c, uint i, uint smp, int a) {                  \
+      return __pd_read_2dmsa_##T(h, c, i, smp, a);                                                                  \
+    }                                                                                                               \
+  };
+
+PD_TEX2DMS(float, "v4f32")
+PD_TEX2DMS(half, "v4f16")
+PD_TEX2DMS(int, "s.v4i32")
+PD_TEX2DMS(uint, "u.v4i32")
+
+__attribute__((pure, nothrow)) uint __pd_width_2dms(__global _texture_2d_ms_t *) __asm__("air.get_width_texture_2d_ms");
+__attribute__((pure, nothrow)) uint __pd_height_2dms(__global _texture_2d_ms_t *) __asm__("air.get_height_texture_2d_ms");
+__attribute__((pure, nothrow)) uint __pd_samples_2dms(__global _texture_2d_ms_t *) __asm__(
+    "air.get_num_samples_texture_2d_ms");
+
+template <class T, access A = access::read> struct texture2d_ms {
+  __global _texture_2d_ms_t *__h;
+
+  vec<T, 4> read(uint2 c, uint smp) const {
+    return __pd_tex2dms<T>::read(__h, c, smp, (int)A);
+  }
+  vec<T, 4> read(ushort2 c, uint smp) const {
+    return __pd_tex2dms<T>::read(__h, __builtin_convertvector(c, uint2), smp, (int)A);
+  }
+  uint get_width() const {
+    return __pd_width_2dms(__h);
+  }
+  uint get_height() const {
+    return __pd_height_2dms(__h);
+  }
+  uint get_num_samples() const {
+    return __pd_samples_2dms(__h);
+  }
+};
+
+template <class T, access A = access::read> struct texture2d_ms_array {
+  __global _texture_2d_ms_array_t *__h;
+
+  vec<T, 4> read(uint2 c, uint i, uint smp) const {
+    return __pd_tex2dms<T>::read(__h, c, i, smp, (int)A);
+  }
+  vec<T, 4> read(ushort2 c, uint i, uint smp) const {
+    return __pd_tex2dms<T>::read(__h, __builtin_convertvector(c, uint2), i, smp, (int)A);
+  }
+};
+
+// unorm packing written out from the MSL specification's conversion rules, no AIR intrinsic involved
+inline uint pack_float_to_unorm4x8(float4 v) {
+  uint4 u = __builtin_convertvector(clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f, uint4);
+  return u.x | u.y << 8 | u.z << 16 | u.w << 24;
+}
+inline float4 unpack_unorm4x8_to_float(uint p) {
+  uint4 u = (uint4)(p & 0xff, p >> 8 & 0xff, p >> 16 & 0xff, p >> 24);
+  return __builtin_convertvector(u, float4) / 255.0f;
+}
+inline uint pack_float_to_unorm2x16(float2 v) {
+  uint2 u = __builtin_convertvector(clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f, uint2);
+  return u.x | u.y << 16;
+}
+inline float2 unpack_unorm2x16_to_float(uint p) {
+  uint2 u = (uint2)(p & 0xffff, p >> 16);
+  return __builtin_convertvector(u, float2) / 65535.0f;
+}
+inline float3 unpack_unorm565_to_float(ushort p) {
+  uint q = p;
+  return (float3)((float)(q >> 11) / 31.0f, (float)(q >> 5 & 0x3f) / 63.0f, (float)(q & 0x1f) / 31.0f);
+}
+inline ushort pack_float_to_unorm565(float3 v) {
+  float3 c = clamp(v, 0.0f, 1.0f);
+  return (ushort)((uint)(c.x * 31.0f + 0.5f) << 11 | (uint)(c.y * 63.0f + 0.5f) << 5 | (uint)(c.z * 31.0f + 0.5f));
+}
+
+// the indirect argument layouts of Metal's public API
+struct MTLDrawPrimitivesIndirectArguments {
+  uint vertexCount;
+  uint instanceCount;
+  uint vertexStart;
+  uint baseInstance;
+};
+struct MTLDrawIndexedPrimitivesIndirectArguments {
+  uint indexCount;
+  uint instanceCount;
+  uint indexStart;
+  int baseVertex;
+  uint baseInstance;
+};
+struct MTLDispatchThreadgroupsIndirectArguments {
+  uint threadgroupsPerGrid[3];
+};
+struct MTLDrawPatchIndirectArguments {
+  uint patchCount;
+  uint instanceCount;
+  uint patchStart;
+  uint baseInstance;
+};
+
+
+// snorm, 10a2 and half packing, written out from the specification rules as the unorm forms above
+inline float __pd_unorm(uint v, uint bits) {
+  return (float)v / (float)((1u << bits) - 1u);
+}
+inline float __pd_snorm(uint v, uint bits) {
+  int s = (int)(v << (32 - bits)) >> (32 - bits);
+  return max((float)s / (float)((1 << (bits - 1)) - 1), -1.0f);
+}
+inline uint __pd_to_unorm(float x, uint bits) {
+  return (uint)rint(clamp(x, 0.0f, 1.0f) * (float)((1u << bits) - 1u));
+}
+inline uint __pd_to_snorm(float x, uint bits) {
+  return (uint)(int)rint(clamp(x, -1.0f, 1.0f) * (float)((1 << (bits - 1)) - 1)) & ((1u << bits) - 1u);
+}
+inline float4 unpack_snorm4x8_to_float(uint v) {
+  return __pd_make<float4>(__pd_snorm(v & 255, 8), __pd_snorm(v >> 8 & 255, 8), __pd_snorm(v >> 16 & 255, 8),
+                __pd_snorm(v >> 24, 8));
+}
+inline float2 unpack_snorm2x16_to_float(uint v) {
+  return __pd_make<float2>(__pd_snorm(v & 65535, 16), __pd_snorm(v >> 16, 16));
+}
+inline float4 unpack_unorm10a2_to_float(uint v) {
+  return __pd_make<float4>(__pd_unorm(v & 1023, 10), __pd_unorm(v >> 10 & 1023, 10), __pd_unorm(v >> 20 & 1023, 10),
+                __pd_unorm(v >> 30, 2));
+}
+inline half4 unpack_unorm4x8_to_half(uint v) {
+  return __pd_make<half4>(unpack_unorm4x8_to_float(v));
+}
+inline half4 unpack_snorm4x8_to_half(uint v) {
+  return __pd_make<half4>(unpack_snorm4x8_to_float(v));
+}
+inline half2 unpack_unorm2x16_to_half(uint v) {
+  return __pd_make<half2>(unpack_unorm2x16_to_float(v));
+}
+inline half2 unpack_snorm2x16_to_half(uint v) {
+  return __pd_make<half2>(unpack_snorm2x16_to_float(v));
+}
+inline half3 unpack_unorm565_to_half(ushort v) {
+  return __pd_make<half3>(unpack_unorm565_to_float(v));
+}
+inline half4 unpack_unorm10a2_to_half(uint v) {
+  return __pd_make<half4>(unpack_unorm10a2_to_float(v));
+}
+inline uint pack_float_to_snorm4x8(float4 x) {
+  return __pd_to_snorm(x.x, 8) | __pd_to_snorm(x.y, 8) << 8 | __pd_to_snorm(x.z, 8) << 16 | __pd_to_snorm(x.w, 8) << 24;
+}
+inline uint pack_float_to_snorm2x16(float2 x) {
+  return __pd_to_snorm(x.x, 16) | __pd_to_snorm(x.y, 16) << 16;
+}
+inline uint pack_float_to_unorm10a2(float4 x) {
+  return __pd_to_unorm(x.x, 10) | __pd_to_unorm(x.y, 10) << 10 | __pd_to_unorm(x.z, 10) << 20 | __pd_to_unorm(x.w, 2) << 30;
+}
+inline uint pack_half_to_unorm4x8(half4 x) {
+  return pack_float_to_unorm4x8(__pd_make<float4>(x));
+}
+inline uint pack_half_to_snorm4x8(half4 x) {
+  return pack_float_to_snorm4x8(__pd_make<float4>(x));
+}
+inline uint pack_half_to_unorm2x16(half2 x) {
+  return pack_float_to_unorm2x16(__pd_make<float2>(x));
+}
+inline uint pack_half_to_snorm2x16(half2 x) {
+  return pack_float_to_snorm2x16(__pd_make<float2>(x));
+}
+// sRGB packing from the spec's conversion rules: rgb through the sRGB curve, alpha linear
+inline float __pd_to_srgb(float c) {
+  c = clamp(c, 0.0f, 1.0f);
+  return c <= 0.0031308f ? c * 12.92f : 1.055f * powr(c, 1.0f / 2.4f) - 0.055f;
+}
+inline float __pd_from_srgb(float c) {
+  return c <= 0.04045f ? c / 12.92f : powr((c + 0.055f) / 1.055f, 2.4f);
+}
+inline uint pack_float_to_srgb_unorm4x8(float4 v) {
+  return pack_float_to_unorm4x8((float4)(__pd_to_srgb(v.x), __pd_to_srgb(v.y), __pd_to_srgb(v.z), v.w));
+}
+inline uint pack_half_to_srgb_unorm4x8(half4 x) {
+  return pack_float_to_srgb_unorm4x8(__pd_make<float4>(x));
+}
+inline float4 unpack_unorm4x8_srgb_to_float(uint p) {
+  float4 v = unpack_unorm4x8_to_float(p);
+  return (float4)(__pd_from_srgb(v.x), __pd_from_srgb(v.y), __pd_from_srgb(v.z), v.w);
+}
+inline half4 unpack_unorm4x8_srgb_to_half(uint p) {
+  return __pd_make<half4>(unpack_unorm4x8_srgb_to_float(p));
+}
+
+struct _texture_3d_t;
+struct _depth_2d_t;
+
+// 3D textures, sample_texture_3d takes what Apple's compiler passes it, the 3D read, write and size
+// queries follow the 2D names and are unchecked against Apple's output
+template <class T> struct __pd_tex3;
+#define PD_TEX3(T, t)                                                                                               \
+  __attribute__((pure, convergent, nothrow)) vec<T, 4> __pd_sample_3d_##T(__global _texture_3d_t *,                 \
+                                                                      __constant _sampler_t *, float3, bool, int3, \
+                                                                      bool, float, float, int) __asm__(            \
+      "pd.sret.air.sample_texture_3d." t);                                                                          \
+  __attribute__((pure, nothrow)) vec<T, 4> __pd_read_3d_##T(__global _texture_3d_t *, uint3, uint, int) __asm__(   \
+      "pd.sret.air.read_texture_3d." t);                                                                            \
+  __attribute__((nothrow)) void __pd_write_3d_##T(__global _texture_3d_t *, uint3, vec<T, 4>, uint, int) __asm__( \
+      "air.write_texture_3d." t);                                                                                   \
+  __attribute__((pure, convergent, nothrow)) vec<T, 4> __pd_sample_cube_##T(__global _texture_cube_t *,             \
+                                                                        __constant _sampler_t *, float3, bool,     \
+                                                                        float, float, int) __asm__(                \
+      "pd.sret.air.sample_texture_cube." t);                                                                        \
+  template <> struct __pd_tex3<T> {                                                                                 \
+    static vec<T, 4> sample(__global _texture_3d_t *h, __constant _sampler_t *s, float3 c, int3 off, bool lod,    \
+                            float v) {                                                                              \
+      return __pd_sample_3d_##T(h, s, c, true, off, lod, v, 0.0f, 0);                                               \
+    }                                                                                                               \
+    static vec<T, 4> read(__global _texture_3d_t *h, uint3 c, uint lod, int a) {                                   \
+      return __pd_read_3d_##T(h, c, lod, a);                                                                        \
+    }                                                                                                               \
+    static void write(__global _texture_3d_t *h, uint3 c, vec<T, 4> v, uint lod, int a) {                          \
+      __pd_write_3d_##T(h, c, v, lod, a);                                                                           \
+    }                                                                                                               \
+    static vec<T, 4> sample(__global _texture_cube_t *h, __constant _sampler_t *s, float3 c, bool lod, float v) {  \
+      return __pd_sample_cube_##T(h, s, c, lod, v, 0.0f, 0);                                                        \
+    }                                                                                                               \
+  };
+
+PD_TEX3(float, "v4f32")
+PD_TEX3(half, "v4f16")
+PD_TEX3(int, "s.v4i32")
+PD_TEX3(uint, "u.v4i32")
+
+__attribute__((pure, nothrow)) uint __pd_width_3d(__global _texture_3d_t *, uint) __asm__("air.get_width_texture_3d");
+__attribute__((pure, nothrow)) uint __pd_height_3d(__global _texture_3d_t *, uint) __asm__("air.get_height_texture_3d");
+__attribute__((pure, nothrow)) uint __pd_depth_3d(__global _texture_3d_t *, uint) __asm__("air.get_depth_texture_3d");
+__attribute__((pure, nothrow)) uint __pd_width_cube(__global _texture_cube_t *, uint) __asm__(
+    "air.get_width_texture_cube");
+
+template <class T, access A = access::sample> struct texture3d {
+  __global _texture_3d_t *__h;
+
+  vec<T, 4> sample(sampler s, float3 c, int3 off = (int3)0) const {
+    return __pd_tex3<T>::sample(__h, __pd_smp(s), c, off, false, 0.0f);
+  }
+  vec<T, 4> sample(sampler s, float3 c, level l, int3 off = (int3)0) const {
+    return __pd_tex3<T>::sample(__h, __pd_smp(s), c, off, true, l.lod);
+  }
+  vec<T, 4> sample(sampler s, float3 c, bias b, int3 off = (int3)0) const {
+    return __pd_tex3<T>::sample(__h, __pd_smp(s), c, off, false, b.value);
+  }
+  vec<T, 4> read(uint3 c, uint lod = 0) const {
+    return __pd_tex3<T>::read(__h, c, lod, (int)A);
+  }
+  vec<T, 4> read(ushort3 c, uint lod = 0) const {
+    return __pd_tex3<T>::read(__h, __builtin_convertvector(c, uint3), lod, (int)A);
+  }
+  void write(vec<T, 4> v, uint3 c, uint lod = 0) const {
+    __pd_tex3<T>::write(__h, c, v, lod, (int)A);
+  }
+  void write(vec<T, 4> v, ushort3 c, uint lod = 0) const {
+    __pd_tex3<T>::write(__h, __builtin_convertvector(c, uint3), v, lod, (int)A);
+  }
+  uint get_width(uint lod = 0) const {
+    return __pd_width_3d(__h, lod);
+  }
+  uint get_height(uint lod = 0) const {
+    return __pd_height_3d(__h, lod);
+  }
+  uint get_depth(uint lod = 0) const {
+    return __pd_depth_3d(__h, lod);
+  }
+};
+
+// depth2d<float>, sample_compare takes what Apple's compiler passes it (with its i32 1 before the coordinate),
+// sample, read and the size queries follow the texture forms and are unchecked
+__attribute__((pure, convergent, nothrow)) float __pd_sample_compare_d2d(__global _depth_2d_t *, __constant _sampler_t *,
+                                                                     int, float2, float, bool, int2, bool, float,
+                                                                     float, int) __asm__(
+    "pd.sret.air.sample_compare_depth_2d.f32");
+__attribute__((pure, convergent, nothrow)) float __pd_sample_d2d(__global _depth_2d_t *, __constant _sampler_t *, float2,
+                                                             bool, int2, bool, float, float, int) __asm__(
+    "pd.sret.air.sample_depth_2d.f32");
+__attribute__((pure, nothrow)) float __pd_read_d2d(__global _depth_2d_t *, uint2, uint, int) __asm__(
+    "pd.sret.air.read_depth_2d.f32");
+__attribute__((pure, nothrow)) uint __pd_width_d2d(__global _depth_2d_t *, uint) __asm__("air.get_width_depth_2d");
+__attribute__((pure, nothrow)) uint __pd_height_d2d(__global _depth_2d_t *, uint) __asm__("air.get_height_depth_2d");
+
+template <class T, access A = access::sample> struct depth2d {
+  __global _depth_2d_t *__h;
+
+  float sample_compare(sampler s, float2 c, float ref, int2 off = (int2)0) const {
+    return __pd_sample_compare_d2d(__h, __pd_smp(s), 1, c, ref, true, off, false, 0.0f, 0.0f, 0);
+  }
+  float sample_compare(sampler s, float2 c, float ref, level l, int2 off = (int2)0) const {
+    return __pd_sample_compare_d2d(__h, __pd_smp(s), 1, c, ref, true, off, true, l.lod, 0.0f, 0);
+  }
+  float sample(sampler s, float2 c, int2 off = (int2)0) const {
+    return __pd_sample_d2d(__h, __pd_smp(s), c, true, off, false, 0.0f, 0.0f, 0);
+  }
+  float read(uint2 c, uint lod = 0) const {
+    return __pd_read_d2d(__h, c, lod, (int)A);
+  }
+  uint get_width(uint lod = 0) const {
+    return __pd_width_d2d(__h, lod);
+  }
+  uint get_height(uint lod = 0) const {
+    return __pd_height_d2d(__h, lod);
+  }
+};
+
+struct MTLQuadTessellationFactorsHalf {
+  ushort edgeTessellationFactor[4], insideTessellationFactor[2];
+};
+struct MTLTriangleTessellationFactorsHalf {
+  ushort edgeTessellationFactor[3], insideTessellationFactor;
+};
+
+} // namespace metal
+
+using metal::matrix;
+using metal::vec;
+using namespace metal;
+
+// whether the pipeline gave this function constant a value: AIR asks with the constant's address
+__attribute__((const, nothrow)) bool __pd_fc_defined(const __global void *) __asm__("air.is_function_constant_defined");
+#define is_function_constant_defined(x) __pd_fc_defined(&(x))
+
+// MSL's vector constructors T(a, b, ...): a function-like macro leaves the type name alone elsewhere
+#define float2(...) ::metal::__pd_make<::float2>(__VA_ARGS__)
+#define float3(...) ::metal::__pd_make<::float3>(__VA_ARGS__)
+#define float4(...) ::metal::__pd_make<::float4>(__VA_ARGS__)
+#define half2(...) ::metal::__pd_make<::half2>(__VA_ARGS__)
+#define half3(...) ::metal::__pd_make<::half3>(__VA_ARGS__)
+#define half4(...) ::metal::__pd_make<::half4>(__VA_ARGS__)
+#define int2(...) ::metal::__pd_make<::int2>(__VA_ARGS__)
+#define int3(...) ::metal::__pd_make<::int3>(__VA_ARGS__)
+#define int4(...) ::metal::__pd_make<::int4>(__VA_ARGS__)
+#define uint2(...) ::metal::__pd_make<::uint2>(__VA_ARGS__)
+#define uint3(...) ::metal::__pd_make<::uint3>(__VA_ARGS__)
+#define uint4(...) ::metal::__pd_make<::uint4>(__VA_ARGS__)
+#define short2(...) ::metal::__pd_make<::short2>(__VA_ARGS__)
+#define short3(...) ::metal::__pd_make<::short3>(__VA_ARGS__)
+#define short4(...) ::metal::__pd_make<::short4>(__VA_ARGS__)
+#define ushort2(...) ::metal::__pd_make<::ushort2>(__VA_ARGS__)
+#define ushort3(...) ::metal::__pd_make<::ushort3>(__VA_ARGS__)
+#define ushort4(...) ::metal::__pd_make<::ushort4>(__VA_ARGS__)
+#define bool2(...) (-::metal::__pd_make<::bool2>(__VA_ARGS__) != 0)
+#define bool3(...) (-::metal::__pd_make<::bool3>(__VA_ARGS__) != 0)
+#define bool4(...) (-::metal::__pd_make<::bool4>(__VA_ARGS__) != 0)
+// shader asserts are compiled out, as with NDEBUG
+#ifndef assert
+#define assert(...) ((void)0)
+#endif
+
+#endif
