@@ -14,18 +14,32 @@ export XDG_CURRENT_DESKTOP="COSMIC"
 export XDG_SESSION_TYPE="wayland"
 export ICED_BACKEND="${ICED_BACKEND:-tiny-skia}"
 export RUST_LOG="${RUST_LOG:-warn}"
+# applet panics are otherwise one line with no location of the caller
+export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
 
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 
-# start session dbus if not already running
+# start session dbus if not already running. Images may ship no dbus, so the bundle carries its own
+# dbus-daemon; --session would use a config path compiled into the build, so the bundled config is named
 DBUS_PID=""
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-daemon >/dev/null 2>&1; then
+    # libdbus refuses to start a bus without a machine id
+    if [ ! -s /etc/machine-id ] && [ ! -s /var/lib/dbus/machine-id ]; then
+        mkdir -p /var/lib/dbus
+        dbus-uuidgen --ensure=/var/lib/dbus/machine-id 2>/dev/null || true
+    fi
     DBUS_SOCK="$XDG_RUNTIME_DIR/bus"
     rm -f "$DBUS_SOCK"
-    dbus-daemon --session --address="unix:path=$DBUS_SOCK" --nofork --nopidfile >/tmp/cosmic-dbus.log 2>&1 &
+    dbus-daemon --config-file="$PREFIX/share/dbus-1/session.conf" --address="unix:path=$DBUS_SOCK" \
+        --nofork --nopidfile >/tmp/cosmic-dbus.log 2>&1 &
     DBUS_PID=$!
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$DBUS_SOCK"
+    i=0
+    while [ ! -S "$DBUS_SOCK" ] && [ $i -lt 25 ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
 fi
 
 cleanup() {

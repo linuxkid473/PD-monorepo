@@ -35,3 +35,12 @@ COSMIC_AUTOSTART_CMD=cosmic-term /opt/cosmic/bin/start-cosmic-pd
 - `libxkbcommon.0.dylib` is linked from PureDarwin's static `libxkbcommon.a` and loaded via `DYLD_LIBRARY_PATH` in `start-cosmic-pd`.
 - Linux hardware-daemon applets (`audio`, `battery`, `bluetooth`, `network`, `a11y`, `osk`) and settings pages depending on `udev`/BlueZ/NetworkManager/UPower/PulseAudio are excluded.
 - `cosmic-term` defaults directly to `$SHELL` or `/bin/zsh` instead of invoking `/usr/bin/login`.
+
+## arm64
+
+The flake also builds for `aarch64-apple-darwin`, and the result runs on PureDarwin's arm64 desktop image in QEMU's `virt`
+machine. See [docs/ARM64.md](docs/ARM64.md) for building, booting, the changes it took and what is known to be broken.
+`nix run .#arm64` builds it; `nix run` alone builds for the host architecture.
+
+The M1 `darwin-vm` virtual machine is not working yet: [docs/M1-DARWIN-VM.md](docs/M1-DARWIN-VM.md) has what was built for it
+(a framebuffer and an input mailbox in qemu-sptm, a ramdisk root builder) and where it stopped.

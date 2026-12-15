@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 00034e8..132f6c7 100644
+index 00034e8..e809087 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -36,3 +36,13 @@ sctk = { package = "smithay-client-toolkit", version = "0.20.0", features = [
@@ -16,6 +16,19 @@ index 00034e8..132f6c7 100644
 +
 +[patch."https://github.com/smithay/smithay"]
 +smithay = { path = "../../vendor/smithay" }
+diff --git a/cosmic-panel-bin/Cargo.toml b/cosmic-panel-bin/Cargo.toml
+index 01e4dc6..1407788 100644
+--- a/cosmic-panel-bin/Cargo.toml
++++ b/cosmic-panel-bin/Cargo.toml
+@@ -73,3 +73,8 @@ zbus = { version = "6.2.1", features = ["tokio", "p2p"] }
+ ordered-stream = "0.2.0"
+ futures = "0.3.31"
+ smallvec = "1.15.1"
++
++# puredarwin allows eight /dev/fsevents watchers system-wide and fsevent-sys segfaults on a refused one;
++# kqueue has no such limit and replaces the fsevents backend for every notify user in the build
++[target.'cfg(target_os = "macos")'.dependencies]
++notify = { version = "8", features = ["macos_kqueue"] }
 diff --git a/cosmic-panel-bin/src/xdg_shell_wrapper/client/handlers/wp_security_context.rs b/cosmic-panel-bin/src/xdg_shell_wrapper/client/handlers/wp_security_context.rs
 index 74c0a55..ad3d7cc 100644
 --- a/cosmic-panel-bin/src/xdg_shell_wrapper/client/handlers/wp_security_context.rs

@@ -1,0 +1,13 @@
+diff --git a/wayland-sys/Cargo.toml b/wayland-sys/Cargo.toml
+index eb3e1d8..98364da 100644
+--- a/wayland-sys/Cargo.toml
++++ b/wayland-sys/Cargo.toml
+@@ -14,6 +14,8 @@ rust-version = "1.86"
+ dlib = { version = "0.5.3", optional = true }
+ libc = { version = "0.2", optional = true }
+ log = { version = "0.4", optional = true }
++once_cell = "1"
++memoffset = "0.9"
+ 
+ [build-dependencies]
+ pkg-config = "0.3.7"

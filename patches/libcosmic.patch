@@ -27,6 +27,36 @@ index 6df4cd0..e60aa86 100644
  freedesktop-icons = { package = "cosmic-freedesktop-icons", git = "https://github.com/pop-os/freedesktop-icons" }
  freedesktop-desktop-entry = { version = "0.8.4", optional = true }
  shlex = { version = "2.0.1", optional = true }
+diff --git a/cosmic-config/Cargo.toml b/cosmic-config/Cargo.toml
+index 711bfd9..2e85dde 100644
+--- a/cosmic-config/Cargo.toml
++++ b/cosmic-config/Cargo.toml
+@@ -19,7 +19,9 @@ cosmic-settings-daemon-zbus = { git = "https://github.com/pop-os/dbus-settings-b
+ zbus = { workspace = true, default-features = false, optional = true }
+ atomicwrites = { git = "https://github.com/jackpot51/rust-atomicwrites" }
+ calloop = { version = "0.14.5", optional = true }
+-notify = "8.2.1"
++# puredarwin allows eight /dev/fsevents watchers system-wide and fsevent-sys segfaults on a refused one;
++# kqueue has no such limit and takes over as the recommended backend when enabled
++notify = { version = "8.2.1", features = ["macos_kqueue"] }
+ ron.workspace = true
+ serde.workspace = true
+ cosmic-config-derive = { path = "../cosmic-config-derive/", optional = true }
+diff --git a/src/app/cosmic.rs b/src/app/cosmic.rs
+index a551ff1..a397e74 100644
+--- a/src/app/cosmic.rs
++++ b/src/app/cosmic.rs
+@@ -749,7 +749,9 @@ where
+     #[cfg(feature = "multi-window")]
+     pub fn view(&self, id: window::Id) -> Element<'_, crate::Action<T::Message>> {
+         crate::widget::text_context_menu::set_current_window_id(id);
+-        #[cfg(all(wayland_platform, target_os = "linux"))]
++        // popups made through surface actions (applet tooltips among them) are rendered from here; gating this on
++        // linux alone makes every such popup fall through to view_window, which panics
++        #[cfg(wayland_platform)]
+         if let Some((_, _, _, Some(v))) = self.surface_views.get(&id) {
+             return v(&self.app);
+         }
 diff --git a/src/core.rs b/src/core.rs
 index 2f606f3..68feead 100644
 --- a/src/core.rs

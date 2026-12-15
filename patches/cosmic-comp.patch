@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 0ee7887..e1c61be 100644
+index 0ee7887..d797da2 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -45,7 +45,7 @@ iced_graphics = { git = "https://github.com/pop-os/libcosmic/", features = [
@@ -27,7 +27,7 @@ index 0ee7887..e1c61be 100644
      "desktop",
      "renderer_glow",
      "renderer_multi",
-@@ -146,5 +139,11 @@ inherits = "release"
+@@ -146,5 +139,16 @@ inherits = "release"
  lto = "fat"
  
  [patch.crates-io]
@@ -40,6 +40,11 @@ index 0ee7887..e1c61be 100644
 +libseat = { version = "0.2.3", features = ["custom_logger"] }
 +wayland-sys = { path = "../../vendor/wayland-rs/wayland-sys" }
 +xkbcommon-dl = { path = "../../vendor/xkbcommon-dl" }
++
++# puredarwin allows eight /dev/fsevents watchers system-wide and fsevent-sys segfaults on a refused one;
++# kqueue has no such limit and replaces the fsevents backend for every notify user in the build
++[target.'cfg(target_os = "macos")'.dependencies]
++notify = { version = "8", features = ["macos_kqueue"] }
 diff --git a/cosmic-comp-config/Cargo.toml b/cosmic-comp-config/Cargo.toml
 index f01a4bb..6a9dec8 100644
 --- a/cosmic-comp-config/Cargo.toml
@@ -194,10 +199,10 @@ index ded15ed..9133c49 100644
          Ok(x) if x == "winit" => winit::init_backend(dh, event_loop, state),
 diff --git a/src/backend/puredarwin/input.rs b/src/backend/puredarwin/input.rs
 new file mode 100644
-index 0000000..285d754
+index 0000000..5f4d92d
 --- /dev/null
 +++ b/src/backend/puredarwin/input.rs
-@@ -0,0 +1,588 @@
+@@ -0,0 +1,728 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// puredarwin hid input backend: reads /dev/usb_hid_kbd and /dev/usb_hid_mouse via calloop
 +
@@ -469,9 +474,21 @@ index 0000000..285d754
 +    }
 +}
 +
++/// input events from the machine, in the padding after row 0 of the PDGOP framebuffer (qemu-sptm hw/display/darwin-fb.c)
++#[derive(Debug)]
++struct Mailbox {
++    base: *const u8,
++    capacity: u32,
++    last_seq: u32,
++}
++
++const MAILBOX_MAGIC: u32 = 0x4e49_4450; // PDIN
++
 +pub struct PdInputBackend {
 +    kbd_fd: Option<OwnedFd>,
 +    mouse_fd: Option<OwnedFd>,
++    mailbox: Option<Mailbox>,
++    abs: (f64, f64),
 +    kbd_token: Option<Token>,
 +    mouse_token: Option<Token>,
 +    last_buttons: u8,
@@ -528,6 +545,8 @@ index 0000000..285d754
 +        Self {
 +            kbd_fd: open_nb("/dev/usb_hid_kbd"),
 +            mouse_fd: open_nb("/dev/usb_hid_mouse"),
++            mailbox: None,
++            abs: (0.0, 0.0),
 +            kbd_token: None,
 +            mouse_token: None,
 +            last_buttons: 0,
@@ -536,7 +555,115 @@ index 0000000..285d754
 +        }
 +    }
 +
++    /// read events from a mailbox at base when its header checks out; events already in the ring are skipped
++    pub fn with_mailbox(mut self, base: *const u8) -> Self {
++        // SAFETY: the caller passes a pointer into the mapped framebuffer with at least 256 readable bytes
++        let (magic, capacity, seq) = unsafe {
++            (
++                u32::from_le(std::ptr::read_volatile(base as *const u32)),
++                u32::from_le(std::ptr::read_volatile(base.add(4) as *const u32)),
++                u32::from_le(std::ptr::read_volatile(base.add(8) as *const u32)),
++            )
++        };
++        if magic == MAILBOX_MAGIC && capacity > 0 && capacity <= 28 {
++            info!("puredarwin input mailbox: {capacity} slots");
++            self.mailbox = Some(Mailbox { base, capacity, last_seq: seq });
++        } else {
++            warn!("puredarwin input mailbox not found (magic {magic:08x})");
++        }
++        self
++    }
++
 +    pub fn drain<F>(&mut self, mut callback: F)
++    where
++        F: FnMut(InputEvent<PdInputBackend>),
++    {
++        self.drain_hid(&mut callback);
++        self.drain_mailbox(&mut callback);
++    }
++
++    fn drain_mailbox<F>(&mut self, mut callback: F)
++    where
++        F: FnMut(InputEvent<PdInputBackend>),
++    {
++        let Some((base, cap, mut last)) = self.mailbox.as_ref().map(|m| (m.base, m.capacity, m.last_seq)) else {
++            return;
++        };
++        // SAFETY: base points into the mapped framebuffer, see with_mailbox
++        let seq = u32::from_le(unsafe { std::ptr::read_volatile(base.add(8) as *const u32) });
++        if seq == last {
++            return;
++        }
++        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
++        // a reader that fell more than a ring behind loses the oldest events
++        if seq.wrapping_sub(last) > cap {
++            last = seq.wrapping_sub(cap);
++        }
++        while last != seq {
++            let slot = (last % cap) as usize;
++            // SAFETY: slot < capacity <= 28, so the 8 byte event is inside the 256 byte mailbox
++            let (kind, code, value) = unsafe {
++                let ev = base.add(16 + slot * 8);
++                (
++                    std::ptr::read_volatile(ev),
++                    u16::from_le(std::ptr::read_unaligned(ev.add(2) as *const u16)),
++                    i32::from_le(std::ptr::read_unaligned(ev.add(4) as *const i32)),
++                )
++            };
++            last = last.wrapping_add(1);
++            let time = self.now_usec();
++            match kind {
++                1 => {
++                    let evdev = code as u32;
++                    if evdev != 0 {
++                        let state = if value != 0 {
++                            self.pressed_keys = self.pressed_keys.saturating_add(1);
++                            KeyState::Pressed
++                        } else {
++                            self.pressed_keys = self.pressed_keys.saturating_sub(1);
++                            KeyState::Released
++                        };
++                        callback(InputEvent::Keyboard {
++                            event: PdKeyEvent { time, key: evdev + 8, state, count: self.pressed_keys },
++                        });
++                    }
++                }
++                2 => {
++                    let state = if value != 0 { ButtonState::Pressed } else { ButtonState::Released };
++                    callback(InputEvent::PointerButton {
++                        event: PdButtonEvent { time, button: code as u32, state },
++                    });
++                }
++                3 => {
++                    let frac = (value.clamp(0, 32767) as f64) / 32767.0;
++                    if code == 0 {
++                        self.abs.0 = frac;
++                    } else {
++                        self.abs.1 = frac;
++                    }
++                    callback(InputEvent::PointerMotionAbsolute {
++                        event: PdAbsMotionEvent { time, x: self.abs.0, y: self.abs.1 },
++                    });
++                }
++                4 => {
++                    let v = value as f64;
++                    let (dx, dy) = if code == 0 { (v, 0.0) } else { (0.0, v) };
++                    callback(InputEvent::PointerMotion { event: PdMotionEvent { time, dx, dy } });
++                }
++                5 => {
++                    callback(InputEvent::PointerAxis {
++                        event: PdAxisEvent { time, vertical: -(value as f64) * 15.0 },
++                    });
++                }
++                _ => {}
++            }
++        }
++        if let Some(m) = self.mailbox.as_mut() {
++            m.last_seq = last;
++        }
++    }
++
++    fn drain_hid<F>(&mut self, mut callback: F)
 +    where
 +        F: FnMut(InputEvent<PdInputBackend>),
 +    {
@@ -591,6 +718,24 @@ index 0000000..285d754
 +                }
 +                self.last_buttons = ev.buttons;
 +            }
++        }
++    }
++
++    /// cosmic-comp finds a device's seat through the DeviceAdded event libinput sends at startup; without it every
++    /// keyboard and pointer event is dropped. The two nodes are always there, so announce them once.
++    pub fn announce<F>(&self, mut callback: F)
++    where
++        F: FnMut(InputEvent<PdInputBackend>),
++    {
++        if self.kbd_fd.is_some() || self.mailbox.is_some() {
++            callback(InputEvent::DeviceAdded {
++                device: PdDevice { id: "pd-kbd", name: "PureDarwin USB HID Keyboard", is_kbd: true },
++            });
++        }
++        if self.mouse_fd.is_some() || self.mailbox.is_some() {
++            callback(InputEvent::DeviceAdded {
++                device: PdDevice { id: "pd-mouse", name: "PureDarwin USB HID Mouse", is_kbd: false },
++            });
 +        }
 +    }
 +
@@ -788,18 +933,21 @@ index 0000000..285d754
 +}
 diff --git a/src/backend/puredarwin/mod.rs b/src/backend/puredarwin/mod.rs
 new file mode 100644
-index 0000000..7412cc2
+index 0000000..5bcf2fe
 --- /dev/null
 +++ b/src/backend/puredarwin/mod.rs
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,577 @@
 +// SPDX-License-Identifier: GPL-3.0-only
-+// puredarwin drm + mesa egl surfaceless + usb hid backend for cosmic-comp
++// puredarwin mesa egl + usb hid backend for cosmic-comp, scanning out through drm dumb buffers
++// when /dev/dri/card0 exists and through PDGOP (the IOGOPFramebuffer / IOVirtIOGPU user client) when it does not
 +
 +use std::borrow::BorrowMut;
 +use std::cell::RefCell;
++use std::ffi::{CStr, c_char};
 +use std::fs::OpenOptions;
 +use std::os::fd::OwnedFd;
 +use std::os::unix::fs::OpenOptionsExt;
++use std::path::Path;
 +use std::time::Duration;
 +
 +use anyhow::{Context, Result, anyhow};
@@ -832,19 +980,160 @@ index 0000000..7412cc2
 +pub mod input;
 +use input::PdInputBackend;
 +
++// PDGOP.c from puredarwin's src/Libraries/PDGOP, built into libPDGOP.a by pd-cosmic's flake
++#[repr(C)]
++#[derive(Default, Clone, Copy)]
++struct PdGopFramebuffer {
++    master_port: u32,
++    service: u32,
++    connect: u32,
++    address: u64,
++    size: u64,
++    width: u32,
++    height: u32,
++    stride: u32,
++    bpp: u32,
++    pixel_type: u32,
++    component_masks: [u32; 3],
++}
++
++#[link(name = "PDGOP", kind = "static")]
++unsafe extern "C" {
++    fn PDGOPOpen(fb: *mut PdGopFramebuffer) -> i32;
++    fn PDGOPClose(fb: *mut PdGopFramebuffer);
++    fn PDGOPPresent(fb: *mut PdGopFramebuffer, x: u32, y: u32, width: u32, height: u32) -> i32;
++    fn PDGOPLastErrorStage() -> *const c_char;
++}
++
++#[link(name = "IOKit", kind = "framework")]
++#[link(name = "CoreFoundation", kind = "framework")]
++unsafe extern "C" {}
++
 +struct DumbSlot {
 +    db: DumbBuffer,
 +    fb: framebuffer::Handle,
 +}
 +
-+pub struct PureDarwinState {
-+    pub renderer: GlowRenderer,
++struct DrmScanout {
 +    drm_fd: DrmDeviceFd,
 +    crtc: crtc::Handle,
 +    connector: connector::Handle,
 +    drm_mode: smithay::reexports::drm::control::Mode,
 +    slots: [DumbSlot; 2],
 +    front: usize,
++}
++
++impl DrmScanout {
++    /// copy a w*h Argb8888 frame into the back dumb buffer and flip to it
++    fn present(&mut self, pixels: &[u8], w: usize, h: usize) -> Result<()> {
++        let back = 1 - self.front;
++        let pitch = self.slots[back].db.pitch() as usize;
++        let src_stride = w * 4;
++
++        {
++            let mut map = self
++                .drm_fd
++                .map_dumb_buffer(&mut self.slots[back].db)
++                .with_context(|| "failed to map drm dumb buffer")?;
++            let dst = map.as_mut();
++            if pitch == src_stride && dst.len() >= src_stride * h {
++                dst[..src_stride * h].copy_from_slice(&pixels[..src_stride * h]);
++            } else {
++                for y in 0..h {
++                    let s0 = y * src_stride;
++                    let d0 = y * pitch;
++                    if d0 + src_stride <= dst.len() && s0 + src_stride <= pixels.len() {
++                        dst[d0..d0 + src_stride].copy_from_slice(&pixels[s0..s0 + src_stride]);
++                    }
++                }
++            }
++        }
++
++        let target_fb = self.slots[back].fb;
++        if let Err(err) = self.drm_fd.set_crtc(
++            self.crtc,
++            Some(target_fb),
++            (0, 0),
++            &[self.connector],
++            Some(self.drm_mode),
++        ) {
++            warn!(?err, "drm set_crtc failed during present");
++        }
++        self.front = back;
++        Ok(())
++    }
++}
++
++struct GopScanout {
++    fb: PdGopFramebuffer,
++    // the readback is Argb8888, bytes B G R A in memory; the framebuffer wants R in the low byte when its red mask is 0xff
++    swap_rb: bool,
++}
++
++impl GopScanout {
++    fn present(&mut self, pixels: &[u8], w: usize, h: usize) -> Result<()> {
++        let fbw = (self.fb.width as usize).min(w);
++        let fbh = (self.fb.height as usize).min(h);
++        let stride = self.fb.stride as usize;
++        let size = self.fb.size as usize;
++        let base = self.fb.address as *mut u8;
++        let src_stride = w * 4;
++
++        for y in 0..fbh {
++            let d0 = y * stride;
++            let s0 = y * src_stride;
++            if d0 + fbw * 4 > size || s0 + fbw * 4 > pixels.len() {
++                break;
++            }
++            // SAFETY: the range was checked against the mapped framebuffer size above
++            let dst = unsafe { std::slice::from_raw_parts_mut(base.add(d0), fbw * 4) };
++            let src = &pixels[s0..s0 + fbw * 4];
++            if self.swap_rb {
++                for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
++                    d[0] = s[2];
++                    d[1] = s[1];
++                    d[2] = s[0];
++                    d[3] = s[3];
++                }
++            } else {
++                dst.copy_from_slice(src);
++            }
++        }
++
++        let kr = unsafe { PDGOPPresent(&mut self.fb, 0, 0, fbw as u32, fbh as u32) };
++        if kr != 0 {
++            warn!(kr, "PDGOPPresent failed");
++        }
++        Ok(())
++    }
++}
++
++impl GopScanout {
++    /// where the machine's input mailbox would be: the padding after the visible pixels of row 0
++    fn mailbox_ptr(&self) -> Option<*const u8> {
++        let w4 = self.fb.width as usize * 4;
++        let stride = self.fb.stride as usize;
++        if self.fb.address == 0 || stride < w4 + 64 || (self.fb.size as usize) < stride {
++            return None;
++        }
++        Some((self.fb.address as usize + w4) as *const u8)
++    }
++}
++
++impl Drop for GopScanout {
++    fn drop(&mut self) {
++        unsafe { PDGOPClose(&mut self.fb) };
++    }
++}
++
++enum Scanout {
++    Drm(DrmScanout),
++    Gop(GopScanout),
++}
++
++pub struct PureDarwinState {
++    pub renderer: GlowRenderer,
++    scanout: Scanout,
 +    offscreen: GlesRenderbuffer,
 +    size: Size<i32, BufferCoord>,
 +    output: Output,
@@ -906,30 +1195,12 @@ index 0000000..7412cc2
 +                        .map_texture(&mapping)
 +                        .with_context(|| "failed to map readback texture")?;
 +
-+                    let back = 1 - self.front;
-+                    let pitch = self.slots[back].db.pitch() as usize;
 +                    let w = self.size.w as usize;
 +                    let h = self.size.h as usize;
-+                    let src_stride = w * 4;
 +
-+                    {
-+                        let mut map = self
-+                            .drm_fd
-+                            .map_dumb_buffer(&mut self.slots[back].db)
-+                            .with_context(|| "failed to map drm dumb buffer")?;
-+                        let dst = map.as_mut();
-+                        if pitch == src_stride && dst.len() >= src_stride * h {
-+                            dst[..src_stride * h].copy_from_slice(&pixels[..src_stride * h]);
-+                        } else {
-+                            for y in 0..h {
-+                                let s0 = y * src_stride;
-+                                let d0 = y * pitch;
-+                                if d0 + src_stride <= dst.len() && s0 + src_stride <= pixels.len() {
-+                                    dst[d0..d0 + src_stride]
-+                                        .copy_from_slice(&pixels[s0..s0 + src_stride]);
-+                                }
-+                            }
-+                        }
++                    match &mut self.scanout {
++                        Scanout::Drm(drm) => drm.present(pixels, w, h)?,
++                        Scanout::Gop(gop) => gop.present(pixels, w, h)?,
 +                    }
 +
 +                    self.frame_count += 1;
@@ -948,17 +1219,6 @@ index 0000000..7412cc2
 +                            }
 +                        }
 +                    }
-+                    let target_fb = self.slots[back].fb;
-+                    if let Err(err) = self.drm_fd.set_crtc(
-+                        self.crtc,
-+                        Some(target_fb),
-+                        (0, 0),
-+                        &[self.connector],
-+                        Some(self.drm_mode),
-+                    ) {
-+                        warn!(?err, "drm set_crtc failed during present");
-+                    }
-+                    self.front = back;
 +                }
 +                drop(fb);
 +
@@ -1010,17 +1270,13 @@ index 0000000..7412cc2
 +    Err(anyhow!("no usable mesa EGLDevice found on puredarwin"))
 +}
 +
-+pub fn init_backend(
-+    dh: &DisplayHandle,
-+    event_loop: &mut EventLoop<'static, State>,
-+    state: &mut State,
-+) -> Result<()> {
-+    let drm_path = std::env::var("COSMIC_DRM_DEVICE").unwrap_or_else(|_| "/dev/dri/card0".into());
++/// open the drm device, pick a connected connector and set up two dumb buffers; returns (scanout, width, height, refresh in mHz)
++fn open_drm(drm_path: &str) -> Result<(DrmScanout, u32, u32, i32)> {
 +    let file = OpenOptions::new()
 +        .read(true)
 +        .write(true)
 +        .custom_flags(libc::O_CLOEXEC)
-+        .open(&drm_path)
++        .open(drm_path)
 +        .with_context(|| format!("failed to open drm device {drm_path}"))?;
 +    let dev_fd = DeviceFd::from(OwnedFd::from(file));
 +    let drm_fd = DrmDeviceFd::new(dev_fd);
@@ -1078,6 +1334,71 @@ index 0000000..7412cc2
 +        .set_crtc(crtc_handle, Some(slot0.fb), (0, 0), &[conn_handle], Some(drm_mode))
 +        .with_context(|| "initial drm set_crtc failed")?;
 +
++    Ok((
++        DrmScanout {
++            drm_fd,
++            crtc: crtc_handle,
++            connector: conn_handle,
++            drm_mode,
++            slots: [slot0, slot1],
++            front: 0,
++        },
++        w as u32,
++        h as u32,
++        refresh_mhz,
++    ))
++}
++
++/// map the boot framebuffer through PDGOP; returns (scanout, width, height, refresh in mHz)
++fn open_gop() -> Result<(GopScanout, u32, u32, i32)> {
++    let mut fb = PdGopFramebuffer::default();
++    let kr = unsafe { PDGOPOpen(&mut fb) };
++    if kr != 0 {
++        let stage = unsafe { CStr::from_ptr(PDGOPLastErrorStage()) }
++            .to_string_lossy()
++            .into_owned();
++        anyhow::bail!("PDGOPOpen failed ({kr}) at stage {stage}");
++    }
++    if fb.bpp != 32 {
++        let bpp = fb.bpp;
++        unsafe { PDGOPClose(&mut fb) };
++        anyhow::bail!("PDGOP framebuffer is {bpp} bpp, only 32 bpp is supported");
++    }
++    let swap_rb = fb.component_masks[0] == 0x0000_00ff;
++    info!(
++        "puredarwin pdgop output {}x{} stride {} bpp {} masks {:08x}/{:08x}/{:08x} size {}",
++        fb.width, fb.height, fb.stride, fb.bpp,
++        fb.component_masks[0], fb.component_masks[1], fb.component_masks[2], fb.size
++    );
++    let (w, h) = (fb.width, fb.height);
++    Ok((GopScanout { fb, swap_rb }, w, h, 60_000))
++}
++
++pub fn init_backend(
++    dh: &DisplayHandle,
++    event_loop: &mut EventLoop<'static, State>,
++    state: &mut State,
++) -> Result<()> {
++    let drm_path = std::env::var("COSMIC_DRM_DEVICE").unwrap_or_else(|_| "/dev/dri/card0".into());
++    // COSMIC_SCANOUT=drm|gop forces one; by default drm when the node exists, else PDGOP
++    let want_gop = match std::env::var("COSMIC_SCANOUT").as_deref() {
++        Ok("gop") => true,
++        Ok("drm") => false,
++        _ => !Path::new(&drm_path).exists(),
++    };
++    let (scanout, w, h, refresh_mhz, output_name, model) = if want_gop {
++        let (gop, w, h, r) = open_gop()?;
++        (Scanout::Gop(gop), w, h, r, "PureDarwin-GOP-1", "GOP")
++    } else {
++        let (drm, w, h, r) = open_drm(&drm_path)?;
++        (Scanout::Drm(drm), w, h, r, "PureDarwin-DRM-1", "DRM")
++    };
++
++    let mailbox_ptr = match &scanout {
++        Scanout::Gop(g) => g.mailbox_ptr(),
++        Scanout::Drm(_) => None,
++    };
++
 +    let egl_display = open_egl_display()?;
 +    let egl_context = EGLContext::new(&egl_display)
 +        .with_context(|| "failed to create mesa EGLContext")?;
@@ -1092,24 +1413,32 @@ index 0000000..7412cc2
 +        .with_context(|| "failed to create offscreen gles renderbuffer")?;
 +
 +    let output = Output::new(
-+        "PureDarwin-DRM-1".to_string(),
++        output_name.to_string(),
 +        PhysicalProperties {
 +            size: (0, 0).into(),
 +            subpixel: Subpixel::Unknown,
 +            make: "PureDarwin".into(),
-+            model: "DRM".into(),
++            model: model.into(),
 +            serial_number: "0".into(),
 +        },
 +    );
++    // a retina-sized output at scale 1 is unreadable; COSMIC_OUTPUT_SCALE overrides the automatic choice
++    let scale: i32 = std::env::var("COSMIC_OUTPUT_SCALE")
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .filter(|s| *s >= 1)
++        .unwrap_or(if w >= 2400 { 2 } else { 1 });
++    info!("puredarwin output scale {scale}");
 +    let mode = Mode {
 +        size: (w as i32, h as i32).into(),
 +        refresh: refresh_mhz,
 +    };
-+    output.change_current_state(Some(mode), Some(Transform::Normal), Some(Scale::Integer(1)), Some((0, 0).into()));
++    output.change_current_state(Some(mode), Some(Transform::Normal), Some(Scale::Integer(scale)), Some((0, 0).into()));
 +    output.set_preferred(mode);
 +    output.user_data().insert_if_missing(|| {
 +        RefCell::new(OutputConfig {
 +            mode: ((w as i32, h as i32), Some(refresh_mhz as u32)),
++            scale: scale as f64,
 +            transform: TransformDef::Normal,
 +            ..Default::default()
 +        })
@@ -1144,9 +1473,22 @@ index 0000000..7412cc2
 +
 +    // poll puredarwin hid input (/dev/usb_hid_kbd + /dev/usb_hid_mouse) at 250hz
 +    let mut input_backend = PdInputBackend::new();
++    if std::env::var("COSMIC_INPUT").as_deref() != Ok("hid") {
++        if let Some(ptr) = mailbox_ptr {
++            input_backend = input_backend.with_mailbox(ptr);
++        }
++    }
++    let mut announced = false;
 +    event_loop
 +        .handle()
 +        .insert_source(Timer::from_duration(Duration::from_millis(4)), move |_, _, state: &mut State| {
++            // the seat exists by the time the loop runs; devices must be announced before cosmic-comp routes their events
++            if !announced {
++                announced = true;
++                input_backend.announce(|event| {
++                    state.process_input_event(event, crate::input::InputBackendId::Normal);
++                });
++            }
 +            input_backend.drain(|event| {
 +                state.process_input_event(event, crate::input::InputBackendId::Normal);
 +            });
@@ -1156,12 +1498,7 @@ index 0000000..7412cc2
 +
 +    let pd_state = PureDarwinState {
 +        renderer,
-+        drm_fd,
-+        crtc: crtc_handle,
-+        connector: conn_handle,
-+        drm_mode,
-+        slots: [slot0, slot1],
-+        front: 0,
++        scanout,
 +        offscreen,
 +        size: buf_size,
 +        output: output.clone(),

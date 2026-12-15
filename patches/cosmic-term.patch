@@ -1,8 +1,8 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 06d21d5..a014e2b 100644
+index 06d21d5..c98b38e 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -85,3 +85,34 @@ debug = true
+@@ -85,3 +85,37 @@ debug = true
  # cosmic-theme = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
  # iced_futures = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
  # iced_winit = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
@@ -37,6 +37,9 @@ index 06d21d5..a014e2b 100644
 +
 +[patch."https://github.com/pop-os/softbuffer"]
 +softbuffer = { path = "../../vendor/softbuffer" }
++
++[patch."https://github.com/pop-os/cosmic-files.git"]
++cosmic-files = { path = "../cosmic-files" }
 diff --git a/src/main.rs b/src/main.rs
 index d84d300..081c141 100644
 --- a/src/main.rs
