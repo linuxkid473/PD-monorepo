@@ -1,0 +1,413 @@
+From 214ff6eabbde87f40ebb605802b6b60a9bef8a71 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Mon, 14 Dec 2026 22:36:11 +1100
+Subject: [PATCH 1/6] image: image-arm64-virt-argon, the minimal image with the
+ generic argon desktop
+
+---
+ nix/image-contents.nix | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/nix/image-contents.nix b/nix/image-contents.nix
+index d8acd5cd..807ef706 100644
+--- a/nix/image-contents.nix
++++ b/nix/image-contents.nix
+@@ -954,6 +954,13 @@ let
+         # the one that really boots from a ramdisk.
+         bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 gopconsole=1 pdtrace=1 serial_video_mirror=1 no_interrupt_masked_debug=1";
+       };
++      # the minimal image with the generic argon desktop, as the jetson tx1's sd root has it: neuswc composites
++      # on the cpu (ARGON_GFX=cpu from the bundle's neuswc.env) into the boot framebuffer, ramfb under QEMU
++      imageArm64VirtArgonBuild = imageArm64VirtMinimalBuild.override (old: {
++        extraPackages = old.extraPackages ++ [ tx1DesktopArm64Bundle fastfetchNoGLArm64Build foundationArm64Build ];
++        rootMB = 3072;
++        imageFileName = "puredarwin-arm64-virt-argon.img";
++      });
+       # the minimal image with PDPolyglot, booted with pdpolyglot=1 so x86_64 programs run translated
+       imageArm64VirtPdpolyglotBuild = imageArm64VirtMinimalBuild.override {
+         extraPackages = [ zshArm64Build libiconvArm64Build toyboxArm64Build
+@@ -2615,6 +2622,7 @@ EOF
+       image-arm64-virt-debug = imageArm64VirtDebugBuild;
+       image-arm64-bcm2837 = imageArm64Bcm2837Build;
+       image-arm64-virt-minimal = imageArm64VirtMinimalBuild;
++      image-arm64-virt-argon = imageArm64VirtArgonBuild;
+       image-arm64-virt-pdpolyglot = imageArm64VirtPdpolyglotBuild;
+       netboot-arm64-virt-minimal = netbootArm64VirtMinimalBuild;
+       image-arm64-virt-minimal-release = imageArm64VirtMinimalReleaseBuild;
+-- 
+2.53.0
+
+
+From 754f14d0264e8e9969de9db741415149a7b8c578 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Mon, 14 Dec 2026 22:55:18 +1100
+Subject: [PATCH 2/6] image-arm64-virt-argon: add the GL root (libGL for
+ QuartzCore)
+
+---
+ nix/image-contents.nix | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/nix/image-contents.nix b/nix/image-contents.nix
+index 807ef706..aca1c4a7 100644
+--- a/nix/image-contents.nix
++++ b/nix/image-contents.nix
+@@ -957,7 +957,7 @@ let
+       # the minimal image with the generic argon desktop, as the jetson tx1's sd root has it: neuswc composites
+       # on the cpu (ARGON_GFX=cpu from the bundle's neuswc.env) into the boot framebuffer, ramfb under QEMU
+       imageArm64VirtArgonBuild = imageArm64VirtMinimalBuild.override (old: {
+-        extraPackages = old.extraPackages ++ [ tx1DesktopArm64Bundle fastfetchNoGLArm64Build foundationArm64Build ];
++        extraPackages = old.extraPackages ++ [ tx1GlRootArm64Bundle tx1DesktopArm64Bundle fastfetchNoGLArm64Build foundationArm64Build ];
+         rootMB = 3072;
+         imageFileName = "puredarwin-arm64-virt-argon.img";
+       });
+-- 
+2.53.0
+
+
+From dbd6b3f86893d9bf329f38b4b376bdb0f1d189a7 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 15 Dec 2026 09:31:51 +1100
+Subject: [PATCH 3/6] image-arm64-virt-argon: the rest of the desktop apps
+
+---
+ nix/image-contents.nix | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/nix/image-contents.nix b/nix/image-contents.nix
+index aca1c4a7..532fc548 100644
+--- a/nix/image-contents.nix
++++ b/nix/image-contents.nix
+@@ -957,7 +957,11 @@ let
+       # the minimal image with the generic argon desktop, as the jetson tx1's sd root has it: neuswc composites
+       # on the cpu (ARGON_GFX=cpu from the bundle's neuswc.env) into the boot framebuffer, ramfb under QEMU
+       imageArm64VirtArgonBuild = imageArm64VirtMinimalBuild.override (old: {
+-        extraPackages = old.extraPackages ++ [ tx1GlRootArm64Bundle tx1DesktopArm64Bundle fastfetchNoGLArm64Build foundationArm64Build ];
++        extraPackages = old.extraPackages ++ [ tx1GlRootArm64Bundle tx1DesktopArm64Bundle fastfetchNoGLArm64Build foundationArm64Build ]
++          # the rest of the desktop apps, the msm builds the desktop list has (no loginwindow: the image logs the first person in)
++          ++ lib.filter (p: builtins.elem (lib.getName p) [
++            "puredarwin-settings" "puredarwin-system-information" "puredarwin-texteditor" "puredarwin-imageviewer"
++            "puredarwin-activity" "puredarwin-disks" "puredarwin-logs" "puredarwin-screenshot" ]) argonDesktopSc8280xpArm64Packages;
+         rootMB = 3072;
+         imageFileName = "puredarwin-arm64-virt-argon.img";
+       });
+-- 
+2.53.0
+
+
+From f350851066bfcc65fb69a46d018b85cc0f810f2c Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 15 Dec 2026 10:30:42 +1100
+Subject: [PATCH 4/6] boards: t6020 (M2 Pro) kernel and collection
+
+---
+ flake.nix              | 4 +++-
+ nix/arm64.nix          | 5 +++++
+ nix/boards.nix         | 1 +
+ nix/image-contents.nix | 7 +++++++
+ 4 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/flake.nix b/flake.nix
+index 3d479b69..023a27ec 100644
+--- a/flake.nix
++++ b/flake.nix
+@@ -1310,6 +1310,8 @@
+             kernelArm64S8000DebugBuild
+             kernelArm64T8103Build
+             kernelArm64T8103DebugBuild
++            kernelArm64T6020Build
++            kernelArm64T6020DebugBuild
+             kernelArm64Bcm2837Build
+             kernelArm64Bcm2837DebugBuild
+             kernelArm64Sun50iBuild
+@@ -1995,7 +1997,7 @@
+             x13sDtb = dtbSc8280xpX13s;
+             mesaDefaultBuild = mesaGpuBuild;
+             inherit
+-              utilityAppBuilds nixPortPackages darwinCrossToolchain exoBuild llvmCrossBuild mesaVenusWaylandBuild garconBuild imageExtraPackagesArm64 imageExtraPackagesArm64Nox imageExtraPackagesArm64Configd imageExtraPackagesArm64Sc8280xp sudoArm64Build iographicsBuild asmjitTestArm64Build pdpolyglotArm64Build isDarwin kc-tools kernelArm64Build kernelArm64VirtBuild kernelArm64VirtDebugBuild kernelArm64VirtAmpBuild kernelArm64T8010Build kernelArm64T8010DebugBuild kernelArm64S8000Build kernelArm64S8000DebugBuild kernelArm64T8103Build kernelArm64T8103DebugBuild kernelArm64Bcm2837Build kernelArm64Bcm2837DebugBuild kernelArm64Sun50iBuild kernelArm64Sun50iDebugBuild kernelArm64Sc8280xpBuild kernelArm64Sc8280xpDebugBuild kernelArm64Sdm670Build kernelArm64Virt4kDebugBuild compilerRtArmv6Build kernelBuild kernelDebugBuild kernelDsymBuild kernelSource kextsArm64Build drmMsmArm64Build a690GlArm64Bundle a690VkArm64Bundle vulkanCtsArm64Build a690CtsArm64Bundle argonMsmArm64Bundle argonDesktopMsmArm64Bundle argonDesktopSc8280xpArm64Packages drmPanfrostArm64Build kextsBuild drmNouveauArm64Build nouveauFirmwareGm20b tegra210XusbFirmware tx1GlRootArm64Bundle tx1DesktopArm64Bundle pdadbdArm64Build lib libiconvArm64Build libxfce4uiBuild libxfce4utilBuild libxfce4windowingBuild migcomDarwinBuild mkPureDarwinBuild clangCrossBuild dsymutilBuild kcToolsGuestBuild nativeLd pkgs splitBaseSystemArm64VirtMinimal splitBaseSystemArm64VirtMinimalRelease splitBaseSystemArm64Sc8280xp splitBaseSystemArm64VirtUserland splitBaseSystemArm64VirtWayland system fastfetchNoGLArm64Build foundationArm64Build vmprobeArm64Build panfrostprobeArm64Build sun50iGlRootArm64Bundle sun50iDhcpArm64Bundle toyboxArm64Build thunarBuild xfce4AppfinderBuild xfce4PanelBuild xfce4SessionBuild xfce4SettingsBuild xfce4TerminalBuild xfconfBuild xfdesktopBuild xfwm4Build xnu-loader xnuHeadersBuild xnuHeadersArm64Build xxdBuild zshArm64Build;
++              utilityAppBuilds nixPortPackages darwinCrossToolchain exoBuild llvmCrossBuild mesaVenusWaylandBuild garconBuild imageExtraPackagesArm64 imageExtraPackagesArm64Nox imageExtraPackagesArm64Configd imageExtraPackagesArm64Sc8280xp sudoArm64Build iographicsBuild asmjitTestArm64Build pdpolyglotArm64Build isDarwin kc-tools kernelArm64Build kernelArm64VirtBuild kernelArm64VirtDebugBuild kernelArm64VirtAmpBuild kernelArm64T8010Build kernelArm64T8010DebugBuild kernelArm64S8000Build kernelArm64S8000DebugBuild kernelArm64T8103Build kernelArm64T8103DebugBuild kernelArm64T6020Build kernelArm64T6020DebugBuild kernelArm64Bcm2837Build kernelArm64Bcm2837DebugBuild kernelArm64Sun50iBuild kernelArm64Sun50iDebugBuild kernelArm64Sc8280xpBuild kernelArm64Sc8280xpDebugBuild kernelArm64Sdm670Build kernelArm64Virt4kDebugBuild compilerRtArmv6Build kernelBuild kernelDebugBuild kernelDsymBuild kernelSource kextsArm64Build drmMsmArm64Build a690GlArm64Bundle a690VkArm64Bundle vulkanCtsArm64Build a690CtsArm64Bundle argonMsmArm64Bundle argonDesktopMsmArm64Bundle argonDesktopSc8280xpArm64Packages drmPanfrostArm64Build kextsBuild drmNouveauArm64Build nouveauFirmwareGm20b tegra210XusbFirmware tx1GlRootArm64Bundle tx1DesktopArm64Bundle pdadbdArm64Build lib libiconvArm64Build libxfce4uiBuild libxfce4utilBuild libxfce4windowingBuild migcomDarwinBuild mkPureDarwinBuild clangCrossBuild dsymutilBuild kcToolsGuestBuild nativeLd pkgs splitBaseSystemArm64VirtMinimal splitBaseSystemArm64VirtMinimalRelease splitBaseSystemArm64Sc8280xp splitBaseSystemArm64VirtUserland splitBaseSystemArm64VirtWayland system fastfetchNoGLArm64Build foundationArm64Build vmprobeArm64Build panfrostprobeArm64Build sun50iGlRootArm64Bundle sun50iDhcpArm64Bundle toyboxArm64Build thunarBuild xfce4AppfinderBuild xfce4PanelBuild xfce4SessionBuild xfce4SettingsBuild xfce4TerminalBuild xfconfBuild xfdesktopBuild xfwm4Build xnu-loader xnuHeadersBuild xnuHeadersArm64Build xxdBuild zshArm64Build;
+           };
+           inherit (imageContents)
+             fullBuild
+diff --git a/nix/arm64.nix b/nix/arm64.nix
+index 9f754a89..f94f00b2 100644
+--- a/nix/arm64.nix
++++ b/nix/arm64.nix
+@@ -2180,6 +2180,9 @@ EOF
+   # Apple M1 (T8103) - Mac mini, for darwin-vm's qemu
+   kernelArm64T8103Build = boardKernels.t8103.release;
+   kernelArm64T8103DebugBuild = boardKernels.t8103.debug;
++  # Apple M2 Pro (T6020), bare metal
++  kernelArm64T6020Build = boardKernels.t6020.release;
++  kernelArm64T6020DebugBuild = boardKernels.t6020.debug;
+   kernelArm64Sc8280xpBuild = boardKernels.sc8280xp.release;
+   kernelArm64Sc8280xpDebugBuild = boardKernels.sc8280xp.debug;
+   kernelArm64Sdm670Build = boardKernels.sdm670.release;
+@@ -2812,6 +2815,8 @@ in
+     kernelArm64S8000DebugBuild
+     kernelArm64T8103Build
+     kernelArm64T8103DebugBuild
++    kernelArm64T6020Build
++    kernelArm64T6020DebugBuild
+     kernelArm64Bcm2837Build
+     kernelArm64Bcm2837DebugBuild
+     kernelArm64Virt4kDebugBuild
+diff --git a/nix/boards.nix b/nix/boards.nix
+index 79c83961..92a42462 100644
+--- a/nix/boards.nix
++++ b/nix/boards.nix
+@@ -12,6 +12,7 @@ let
+     t8010 = { machine = "T8010"; configs = [ "RELEASE" "DEBUG" ]; kc = "kc-arm64-t8010"; };
+     s8000 = { machine = "S8000"; configs = [ "RELEASE" "DEBUG" ]; kc = "kc-arm64-t8010"; kcBase = "fffffff006000000"; };
+     t8103 = { machine = "T8103"; configs = [ "RELEASE" "DEBUG" ]; kc = "kc-arm64"; };
++    t6020 = { machine = "T6020"; configs = [ "RELEASE" "DEBUG" ]; kc = "kc-arm64"; };
+     sc8280xp = { machine = "SC8280XP"; configs = [ "RELEASE" "DEBUG" ]; kc = "kc-arm64"; };
+     sdm670 = { machine = "SDM670"; configs = [ "RELEASE" ]; kc = "kc-arm64"; };
+   };
+diff --git a/nix/image-contents.nix b/nix/image-contents.nix
+index 532fc548..59d0b2d0 100644
+--- a/nix/image-contents.nix
++++ b/nix/image-contents.nix
+@@ -36,6 +36,8 @@
+ , kernelArm64S8000DebugBuild
+ , kernelArm64T8103Build
+ , kernelArm64T8103DebugBuild
++, kernelArm64T6020Build
++, kernelArm64T6020DebugBuild
+ , kernelArm64Bcm2837Build
+ , kernelArm64Bcm2837DebugBuild
+ , kernelArm64Sun50iBuild
+@@ -573,6 +575,8 @@ let
+     kernel-arm64-s8000-debug = kernelArm64S8000DebugBuild;
+     kernel-arm64-t8103 = kernelArm64T8103Build;
+     kernel-arm64-t8103-debug = kernelArm64T8103DebugBuild;
++    kernel-arm64-t6020 = kernelArm64T6020Build;
++    kernel-arm64-t6020-debug = kernelArm64T6020DebugBuild;
+     kernel-arm64-t8010-debug = kernelArm64T8010DebugBuild;
+     kernel-arm64-bcm2837 = kernelArm64Bcm2837Build;
+     kernel-arm64-bcm2837-debug = kernelArm64Bcm2837DebugBuild;
+@@ -737,6 +741,8 @@ let
+       kcArm64A733ReleaseBuild = boardKc "virtamp" kernelArm64VirtAmpBuild { };
+       # M1 for darwin-vm: the virt collection's kexts over the T8103 kernel, same large-memory base
+       kcArm64T8103DebugBuild = boardKc "t8103" kernelArm64T8103DebugBuild { };
++      # M2 Pro (t6020) bare metal
++      kcArm64T6020DebugBuild = boardKc "t6020" kernelArm64T6020DebugBuild { };
+       kcArm64T8010DebugBuild = boardKc "t8010" kernelArm64T8010DebugBuild { };
+       # the A9 (S8000) collection for Inferno's s8000 machine, the same kext set as T8010
+       kcArm64S8000DebugBuild = (boardKc "s8000" kernelArm64S8000DebugBuild {
+@@ -2579,6 +2585,7 @@ EOF
+       kc-arm64-t8010-debug = kcArm64T8010DebugBuild;
+       kc-arm64-s8000-debug = kcArm64S8000DebugBuild;
+       kc-arm64-t8103-debug = kcArm64T8103DebugBuild;
++      kc-arm64-t6020-debug = kcArm64T6020DebugBuild;
+       image-arm64-t8103 = imageArm64T8103Build;
+       ramdisk-arm64-t8010 = ramdiskArm64T8010Build;
+       ramdisk-arm64-s8000 = ramdiskArm64S8000Build;
+-- 
+2.53.0
+
+
+From 4bd018669bf020247cb5c54571a16c787d295e19 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 15 Dec 2026 10:34:20 +1100
+Subject: [PATCH 5/6] xnu: T6000 board for the M2 Pro (t6020)
+
+---
+ nix/boards.nix                                      | 2 +-
+ src/Kernel/xnu/cmake/MakeInc.def.in                 | 7 +++++--
+ src/Kernel/xnu/pexpert/pexpert/arm64/board_config.h | 5 ++++-
+ 3 files changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/nix/boards.nix b/nix/boards.nix
+index 92a42462..0fc708a8 100644
+--- a/nix/boards.nix
++++ b/nix/boards.nix
+@@ -12,7 +12,7 @@ let
+     t8010 = { machine = "T8010"; configs = [ "RELEASE" "DEBUG" ]; kc = "kc-arm64-t8010"; };
+     s8000 = { machine = "S8000"; configs = [ "RELEASE" "DEBUG" ]; kc = "kc-arm64-t8010"; kcBase = "fffffff006000000"; };
+     t8103 = { machine = "T8103"; configs = [ "RELEASE" "DEBUG" ]; kc = "kc-arm64"; };
+-    t6020 = { machine = "T6020"; configs = [ "RELEASE" "DEBUG" ]; kc = "kc-arm64"; };
++    t6020 = { machine = "T6000"; configs = [ "RELEASE" "DEBUG" ]; kc = "kc-arm64"; };
+     sc8280xp = { machine = "SC8280XP"; configs = [ "RELEASE" "DEBUG" ]; kc = "kc-arm64"; };
+     sdm670 = { machine = "SDM670"; configs = [ "RELEASE" ]; kc = "kc-arm64"; };
+   };
+diff --git a/src/Kernel/xnu/cmake/MakeInc.def.in b/src/Kernel/xnu/cmake/MakeInc.def.in
+index 700434fd..4188b6ca 100644
+--- a/src/Kernel/xnu/cmake/MakeInc.def.in
++++ b/src/Kernel/xnu/cmake/MakeInc.def.in
+@@ -34,7 +34,7 @@ SUPPORTED_ARM_MACHINE_CONFIGS = NONE
+ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else
+ SUPPORTED_ARM_MACHINE_CONFIGS = T8002 T8004
+-SUPPORTED_ARM64_MACHINE_CONFIGS = T7000 T7001 S8000 S8001 T8010 T8011 T8103 BCM2837 VIRT VIRT4K VIRTAMP SUN50I SC8280XP SDM670
++SUPPORTED_ARM64_MACHINE_CONFIGS = T7000 T7001 S8000 S8001 T8010 T8011 T8103 T6000 BCM2837 VIRT VIRT4K VIRTAMP SUN50I SC8280XP SDM670
+ 
+ endif
+ 
+@@ -66,6 +66,9 @@ MACHINE_FLAGS_ARM64_T7001 = -DARM64_BOARD_CONFIG_T7001
+ MACHINE_FLAGS_ARM64_S8000 = -DARM64_BOARD_CONFIG_S8000 -DCURRENT_MACHINE_CONFIG_LC=$(CURRENT_MACHINE_CONFIG_LC) -mcpu=apple-a9
+ # M1, for darwin-vm's qemu (-M darwin) with Apple's j274 device tree
+ MACHINE_FLAGS_ARM64_T8103 = -DARM64_BOARD_CONFIG_T8103 -D__ARM_ARCH_8_2__=1 -DCURRENT_MACHINE_CONFIG_LC=$(CURRENT_MACHINE_CONFIG_LC) -mcpu=apple-m1 -DPUREDARWIN_NO_KERNEL_INTEGRITY
++# M1 Pro's board config (H13 cores, 42-bit physical addresses, many clusters), for the M2 Pro (t6020) under m1n1:
++# the open-source xnu's H14 boards need SPTM, which PureDarwin does not have
++MACHINE_FLAGS_ARM64_T6000 = -DARM64_BOARD_CONFIG_T6000 -D__ARM_ARCH_8_2__=1 -DCURRENT_MACHINE_CONFIG_LC=$(CURRENT_MACHINE_CONFIG_LC) -mcpu=apple-m1 -DPUREDARWIN_NO_KERNEL_INTEGRITY
+ MACHINE_FLAGS_ARM64_S8001 = -DARM64_BOARD_CONFIG_S8001
+ MACHINE_FLAGS_ARM_T8002 = -DARM_BOARD_CONFIG_T8002
+ MACHINE_FLAGS_ARM_T8004 = -DARM_BOARD_CONFIG_T8004
+@@ -411,7 +414,7 @@ ARM64_KC_BASE      =0xfffffff006000000
+ # is a separate KC-layout bug (kc-tools emits two __TEXT_EXEC segments), not a
+ # consequence of this.
+ # VIRTAMP is VIRT with an E and a P cluster: the same geometry
+-ifneq ($(filter VIRT VIRTAMP SC8280XP SDM670 T8103,$(CURRENT_MACHINE_CONFIG)),)
++ifneq ($(filter VIRT VIRTAMP SC8280XP SDM670 T8103 T6000,$(CURRENT_MACHINE_CONFIG)),)
+ LARGE_MEMORY_DEFINE=-DARM_LARGE_MEMORY=1
+ ARM64_PLKSEG_ADDR  =0xfffffe0004004000
+ ARM64_LINK_ADDR    =0xfffffe0007004000
+diff --git a/src/Kernel/xnu/pexpert/pexpert/arm64/board_config.h b/src/Kernel/xnu/pexpert/pexpert/arm64/board_config.h
+index 8a2598bb..dbf83578 100644
+--- a/src/Kernel/xnu/pexpert/pexpert/arm64/board_config.h
++++ b/src/Kernel/xnu/pexpert/pexpert/arm64/board_config.h
+@@ -72,7 +72,7 @@
+ #define MAX_CPU_CLUSTER_PHY_ID         10
+ #define HAS_IOA                        1
+ 
+-#ifndef CONFIG_SPTM
++#if !defined(CONFIG_SPTM) && !defined(PUREDARWIN_NO_KERNEL_INTEGRITY)
+ #define PMAP_CS                        1
+ #define PMAP_CS_ENABLE                 1
+ #define XNU_MONITOR                    1 /* Secure pmap runtime */
+@@ -80,7 +80,10 @@
+ 
+ 
+ #define __ARM_42BIT_PA_SPACE__         1
++// PureDarwin has no AppleARMSMP: its platform expert's IOCPUs start the cores (as for T8103)
++#if !defined(PUREDARWIN_NO_KERNEL_INTEGRITY)
+ #define USE_APPLEARMSMP                1
++#endif
+ 
+ 
+ #define SPTM_TRACING_DISABLED          1
+-- 
+2.53.0
+
+
+From c70c40ada6c615ad6b834c70c3535a8d23d5e657 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 15 Dec 2026 10:37:21 +1100
+Subject: [PATCH 6/6] xnu: MASTER.arm64.t6000
+
+---
+ src/Kernel/xnu/config/MASTER.arm64.t6000 | 101 +++++++++++++++++++++++
+ 1 file changed, 101 insertions(+)
+ create mode 100644 src/Kernel/xnu/config/MASTER.arm64.t6000
+
+diff --git a/src/Kernel/xnu/config/MASTER.arm64.t6000 b/src/Kernel/xnu/config/MASTER.arm64.t6000
+new file mode 100644
+index 00000000..8ccc6472
+--- /dev/null
++++ b/src/Kernel/xnu/config/MASTER.arm64.t6000
+@@ -0,0 +1,101 @@
++#
++# Mach Operating System
++# Copyright (c) 1986 Carnegie-Mellon University
++# Copyright 2001-2018 Apple Inc.
++#
++# All rights reserved.  The CMU software License Agreement
++# specifies the terms and conditions for use and redistribution.
++#
++######################################################################
++#
++#  Master Apple configuration file (see the master machine independent
++#  configuration file for a description of the file format).
++#
++######################################################################
++#
++#  Standard Apple OS Configurations:
++#  -------- ----- -- ---------------
++#
++#  ARM_EXTRAS_BASE = [ nos_arm_pmap nos_arm_asm ]
++#  KERNEL_BASE =    [ arm64 xsmall msgb_small config_embedded config_requires_u32_munging ARM_EXTRAS_BASE ]
++#  KERNEL_RELEASE = [ KERNEL_BASE ]
++#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug pgtrace ]
++#  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_ltable_stats config_ltable_debug config_waitq_stats config_workloop_debug config_waitq_debug pgtrace ]
++#  BSD_BASE =       [ mach_bsd config_vfork config_workqueue psynch config_proc_uuid_policy config_personas ]
++#  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel ]
++#  BSD_DEV =        [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
++#  BSD_DEBUG =      [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs quota config_triggers config_ext_resolver config_rosv_startup config_firmlinks]
++#  FILESYS_RELEASE= [ FILESYS_BASE ]
++#  FILESYS_DEV =    [ FILESYS_BASE fdesc ]
++#  FILESYS_DEBUG =  [ FILESYS_BASE fdesc ]
++#  NFS_DEV =        [ nfsclient nfsserver config_nfs_gss ]
++#  NFS_RELEASE =    [ nfsclient ]
++#  NFS_DEBUG =      [ nfsclient config_nfs_gss ]
++#  SKYWALK_BASE =   [ skywalk config_nexus_user_pipe config_nexus_kernel_pipe config_nexus_flowswitch config_nexus_netif ]
++#  SKYWALK_RELEASE = [ SKYWALK_BASE ]
++#  SKYWALK_DEV =    [ SKYWALK_BASE ]
++#  SKYWALK_DEBUG =  [ SKYWALK_BASE ]
++#  NETWORKING =     [ inet bpfilter if_bridge traffic_mgt dummynet ah_all_crypto if_fake ]
++#  NETWORKING_RELEASE = [ NETWORKING ]
++#  NETWORKING_DEV = [ NETWORKING_RELEASE packet_mangler if_headless ]
++#  NETWORKING_DEBUG = [ NETWORKING_DEV ]
++#  VPN =            [ ipsec flow_divert necp content_filter ]
++#  PF =             [ pf ]
++#  MULTIPATH =      [ multipath mptcp ]
++#  IOKIT_BASE =     [ iokit iokitcpp no_kextd no_kernel_hid config_sleep ]
++#  IOKIT_RELEASE =  [ IOKIT_BASE ]
++#  IOKIT_DEV =      [ IOKIT_BASE iokitstats iotracking ]
++#  IOKIT_DEBUG =    [ IOKIT_BASE iokitstats iotracking]
++#  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips zlib crypto_sha2 ]
++#  LIBKERN_RELEASE =[ LIBKERN_BASE ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE iotracking ]
++#  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
++#  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp kperf kpc ]
++#  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger interrupt_masked_debug ]
++#  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger interrupt_masked_debug ]
++#  MACH_BASE =      [ mach slidable config_ecc_logging vc_progress_white mdebug ipc_debug importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_service_port_info ]
++#  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
++#  MACH_DEV =       [ MACH_BASE task_zone_info config_io_accounting importance_trace ]
++#  MACH_DEBUG =     [ MACH_BASE task_zone_info config_io_accounting importance_trace importance_debug ]
++#  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_sched_auto_join config_preadopt_tg config_taskwatch ]
++#  SCHED_RELEASE =  [ SCHED_BASE ]
++#  SCHED_DEV =      [ SCHED_BASE ]
++#  SCHED_DEBUG =    [ SCHED_BASE config_sched_grrr config_sched_proto ]
++#  VM_BASE =        [ vm_pressure_events memorystatus config_code_decryption phantom_cache config_secluded_memory config_background_queue config_cs_validation_bitmap dirtystatus_tracking config_deferred_reclaim phys_write_acct config_pmap_ppl ]
++#  VM_RELEASE =     [ VM_BASE ]
++#  VM_DEV =         [ VM_BASE dynamic_codesigning ]
++#  VM_DEBUG =       [ VM_BASE dynamic_codesigning ]
++#  SECURITY_BASE =     [ config_macf config_audit kernel_integrity config_secure_bsd_root config_csr config_csr_from_dt ]
++#  SECURITY_RELEASE = [ SECURITY_BASE ]
++#  SECURITY_DEV =     [ SECURITY_BASE config_setuid config_kas_info ]
++#  SECURITY_DEBUG =   [ SECURITY_BASE config_setuid config_kas_info ]
++#  RELEASE =        [ KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE NFS_RELEASE SKYWALK_RELEASE NETWORKING_RELEASE PF MULTIPATH VPN IOKIT_RELEASE LIBKERN_RELEASE PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE SECURITY_RELEASE ]
++#  DEVELOPMENT =    [ KERNEL_DEV     BSD_DEV     FILESYS_DEV NFS_DEV SKYWALK_DEV     NETWORKING_DEV PF MULTIPATH VPN IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     SECURITY_DEV ]
++#  DEBUG =          [ KERNEL_DEBUG   BSD_DEBUG   FILESYS_DEBUG NFS_DEBUG  SKYWALK_DEBUG   NETWORKING_DEBUG PF MULTIPATH VPN IOKIT_DEBUG   LIBKERN_DEBUG   PERF_DBG_DEBUG   MACH_DEBUG   SCHED_DEBUG   VM_DEBUG   SECURITY_DEBUG ]
++#  KASAN =          [ DEVELOPMENT config_kasan config_ubsan config_ksancov ]
++#
++######################################################################
++#
++machine		"arm64"						# <arm64>
++
++makeoptions	OSFMK_MACHINE = "arm64"				# <mach>
++
++options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
++options     TRASH_VFP_ON_SAVE   # <debug,trash_vfp>
++options		ALTERNATE_DEBUGGER	# <alternate_debugger>
++
++# macOS userland (lsd, WindowServer) holds far more than xsmall's 1024 vnodes,
++# at the cap the table fills and vnode_create waits forever
++options   CONFIG_VNODES=263168		# <xsmall>
++
++options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
++
++options	  CONFIG_MACH_APPROXIMATE_TIME
++
++options   CONFIG_KERNEL_INTEGRITY		# <kernel_integrity>
++
++options CONFIG_PGTRACE                                      # <pgtrace>
++options CONFIG_PGTRACE_NONKEXT                              # <pgtrace_nonkext>
++pseudo-device   pgtrace     1   init    pgtrace_dev_init    # <pgtrace_nonkext>
+-- 
+2.53.0
+
