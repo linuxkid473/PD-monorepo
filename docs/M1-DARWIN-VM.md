@@ -26,7 +26,7 @@ So nothing for `cosmic-comp` to draw on, nothing to read input from, and a root 
 ### QEMU side (qemu-sptm)
 
 `hw/display/darwin-fb.c`, `include/hw/display/darwin-fb.h`, plus small edits in `hw/arm/darwin.c`, `hw/arm/xnuboot_sptm.c`,
-`include/xnu/boot/xnuboot.h` and `hw/display/meson.build`. Carried as part of `qemu-sptm-pd.patch` in the darwin-vm repo.
+`include/xnu/boot/xnuboot.h` and `hw/display/meson.build`. Carried as `scripts/m1/qemu-sptm-darwin-fb.patch` (the whole set of qemu-sptm changes, including the earlier VARange and alignment fixes).
 
 `-M darwin,fb=1280x800` creates a RAM framebuffer at physical `0x1000000000` (above DRAM and the SoC I/O ranges), 32 bits per
 pixel, and describes it to XNU in `boot_args.Video` (`v_baseAddr`, `v_display = 1`, `v_rowBytes`, `v_width`, `v_height`,
@@ -99,7 +99,8 @@ from the lines that follow it, which are `initPlatformInterruptsLate()` (the AIC
 # in the OrbStack machine, with out-arm64/ built
 scripts/make-m1-root.sh ~/darwin-vm/firmware-m1/root-ext4.img <desktop-image.img> out-arm64 m1-root-cosmic.img 1536
 
-# on the Mac, in darwin-vm
-ROOT=root-cosmic.img FB=1280x800 MEM=4G DISPLAY_MODE=cocoa ./run-pd-m1-sock.sh
-python3 m1-console.py run 'tail /tmp/cosmic-comp.log'     # serial shell over m1.sock; QMP on m1.qmp.sock
+# on the Mac: patch and rebuild qemu-sptm, then from the darwin-vm checkout
+git -C qemu-sptm apply /path/to/pd-cosmic/scripts/m1/qemu-sptm-darwin-fb.patch && ninja -C qemu-sptm/build qemu-system-aarch64
+ROOT=root-cosmic.img FB=1280x800 MEM=4G DISPLAY_MODE=cocoa /path/to/pd-cosmic/scripts/m1/run-m1.sh
+/path/to/pd-cosmic/scripts/m1/m1-console.py run 'tail /tmp/cosmic-comp.log'    # serial shell over m1.sock; QMP on m1.qmp.sock
 ```

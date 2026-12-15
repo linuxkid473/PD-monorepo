@@ -1,0 +1,409 @@
+diff --git a/hw/arm/darwin.c b/hw/arm/darwin.c
+index 246476d..064782d 100644
+--- a/hw/arm/darwin.c
++++ b/hw/arm/darwin.c
+@@ -22,6 +22,7 @@
+ #include "xnu/patch.h"
+ #include "xnu/macho.h"
+ #include "hw/intc/apple_aic.h"
++#include "hw/display/darwin-fb.h"
+ 
+ // See device tree specification section 2.3.8: ranges
+ #define IO_RANGE_BASE_OFFSET     1
+@@ -61,6 +62,10 @@ MACHINE_CLASS_ARG(sptm);
+ MACHINE_CLASS_ARG(txm);
+ MACHINE_CLASS_ARG(tc);
+ MACHINE_CLASS_ARG(ramdisk);
++MACHINE_CLASS_ARG(fb);
++
++// the framebuffer lives well above DRAM and the SoC I/O ranges
++#define DARWIN_FB_BASE 0x1000000000ULL
+ 
+ static void alloc_zeroed(const char *name, hwaddr pa, size_t len) {
+     if (0 == len) {
+@@ -222,6 +227,13 @@ static void darwin_init(MachineState *ms) {
+     cpu->has_el2 = true;
+     cpu->has_el3 = false;
+ 
++    // Apple cores have no FEAT_LVA; XNU (DEBUG) asserts ID_AA64MMFR2_EL1.VARange == 0, but 'max' sets it
++    {
++        uint64_t mmfr2 = GET_IDREG(&cpu->isar, ID_AA64MMFR2);
++        mmfr2 &= ~(0xfull << 16); /* ID_AA64MMFR2_EL1.VARange, bits [19:16] */
++        SET_IDREG(&cpu->isar, ID_AA64MMFR2, mmfr2);
++    }
++
+     // Disable CBAR because some MSRs conflict with Apple Si specific ones (see aarch64_a57_initfn)
+     unset_feature(&cpu->env, ARM_FEATURE_CBAR);
+     unset_feature(&cpu->env, ARM_FEATURE_CBAR_RO);
+@@ -239,6 +251,19 @@ static void darwin_init(MachineState *ms) {
+     info->dram_base = *(u64*)adt_get_prop_val(chosen_node, "dram-base");
+     info->dram_size = *(u64*)adt_get_prop_val(chosen_node, "dram-size");
+ 
++    if (info->fb) {
++        unsigned fbw = 0, fbh = 0;
++        DarwinFbInfo fbi;
++        if (2 != sscanf(info->fb, "%ux%u", &fbw, &fbh) || !darwin_fb_create(DARWIN_FB_BASE, fbw, fbh, &fbi)) {
++            fprintf(stderr, "error: fb=%s is not a usable WIDTHxHEIGHT\n", info->fb);
++            exit(1);
++        }
++        info->fb_base = fbi.base;
++        info->fb_width = fbi.width;
++        info->fb_height = fbi.height;
++        info->fb_stride = fbi.stride;
++    }
++
+     s->cpu = ARM_CPU(cpuobj);
+     arm_load_xnu(s->cpu, ms, info);
+     if (info->has_mte) setup_mte(cpuobj, MACHINE(s), info);
+@@ -314,6 +339,7 @@ static void darwin_machine_class_init(ObjectClass *oc, const void *data) {
+     object_class_property_add_str(oc, "txm", txm_darwin_class_get, txm_darwin_class_set);
+     object_class_property_add_str(oc, "tc", tc_darwin_class_get, tc_darwin_class_set);
+     object_class_property_add_str(oc, "ramdisk", ramdisk_darwin_class_get, ramdisk_darwin_class_set);
++    object_class_property_add_str(oc, "fb", fb_darwin_class_get, fb_darwin_class_set);
+ 
+     darwin_machine_init(mc);
+ }
+diff --git a/hw/arm/xnuboot_sptm.c b/hw/arm/xnuboot_sptm.c
+index b96d421..dfcf2b4 100644
+--- a/hw/arm/xnuboot_sptm.c
++++ b/hw/arm/xnuboot_sptm.c
+@@ -454,7 +454,8 @@ static void arm_load_xnu_nosptm(ARMCPU *cpu, MachineState *ms, struct xnu_boot_i
+     // not in the first huge page of DRAM
+     hwaddr tc_base_phys = info->dram_base + DARWIN_HUGE_PAGE_SIZE;
+     hwaddr xnu_load_phys = info->dram_base + XNU_STRIP_VMA(bkc_mi.virtlo);
+-    hwaddr args_base_phys  = info->dram_base + XNU_STRIP_VMA(bkc_mi.virthi);
++    /* A kernel collection whose last segment isn't page-sized (PureDarwin's) must not put boot_args at an unaligned address */
++    hwaddr args_base_phys  = ROUND_NEXT_PAGE(info->dram_base + XNU_STRIP_VMA(bkc_mi.virthi));
+     hwaddr dtree_base_phys = ROUND_NEXT_PAGE(args_base_phys + sizeof(boot_args));
+     hwaddr rd_base_phys = ROUND_NEXT_PAGE(dtree_base_phys + info->dtree_f.len);
+ 
+@@ -486,6 +487,15 @@ static void arm_load_xnu_nosptm(ARMCPU *cpu, MachineState *ms, struct xnu_boot_i
+     args.deviceTreeP = dtree_base_phys - args.physBase + args.virtBase;
+     args.deviceTreeLength = info->dtree_f.len;
+     g_strlcpy(args.CommandLine, info->args, BOOT_LINE_LENGTH);
++    if (info->fb_base) {
++        // physical base; XNU takes the low two bits as flags. v_depth carries 32 bits per pixel, no rotation or scale
++        args.Video.v_baseAddr = info->fb_base;
++        args.Video.v_display = 1;
++        args.Video.v_rowBytes = info->fb_stride;
++        args.Video.v_width = info->fb_width;
++        args.Video.v_height = info->fb_height;
++        args.Video.v_depth = 32;
++    }
+ 
+     assert(args.topOfKernelData > bkc_mi.physlo + (bkc_mi.virthi - bkc_mi.virtlo));
+ 
+diff --git a/hw/display/darwin-fb.c b/hw/display/darwin-fb.c
+new file mode 100644
+index 0000000..8f02c26
+--- /dev/null
++++ b/hw/display/darwin-fb.c
+@@ -0,0 +1,237 @@
++/*
++ * darwin-fb: RAM framebuffer and input mailbox for the -M darwin machine, see include/hw/display/darwin-fb.h
++ */
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qemu/atomic.h"
++#include "qapi/error.h"
++#include "hw/core/qdev.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/qdev-properties.h"
++#include "system/address-spaces.h"
++#include "ui/console.h"
++#include "ui/input.h"
++#include "framebuffer.h"
++#include "hw/display/darwin-fb.h"
++
++#define TYPE_DARWIN_FB "darwin-fb"
++OBJECT_DECLARE_SIMPLE_TYPE(DarwinFbState, DARWIN_FB)
++
++enum { EV_KEY = 1, EV_BTN = 2, EV_ABS = 3, EV_REL = 4, EV_WHEEL = 5 };
++
++typedef struct DarwinFbEvent {
++    uint8_t  kind;
++    uint8_t  reserved;
++    uint16_t code;
++    int32_t  value;
++} DarwinFbEvent;
++
++struct DarwinFbState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion vram;
++    MemoryRegionSection section;
++    QemuConsole *con;
++    QemuInputHandlerState *kbd, *ptr;
++
++    uint32_t width, height, stride;
++    uint64_t base;
++    bool invalidate;
++
++    uint8_t *mailbox;     /* host pointer to the mailbox in the vram */
++    uint32_t capacity;
++    uint32_t seq;
++};
++
++static void fb_draw_line(void *opaque, uint8_t *dst, const uint8_t *src, int width, int deststep)
++{
++    memcpy(dst, src, (size_t)width * 4);
++}
++
++static bool fb_update(void *opaque)
++{
++    DarwinFbState *s = opaque;
++    DisplaySurface *surface = qemu_console_surface(s->con);
++    int first = 0, last = 0;
++
++    if (s->invalidate) {
++        framebuffer_update_memory_section(&s->section, &s->vram, 0, s->height, s->stride);
++    }
++    framebuffer_update_display(surface, &s->section, s->width, s->height, s->stride,
++                               s->width * 4, 0, s->invalidate, fb_draw_line, s, &first, &last);
++    if (first >= 0) {
++        qemu_console_update(s->con, 0, first, s->width, last - first + 1);
++    }
++    s->invalidate = false;
++    return true;
++}
++
++static void fb_invalidate(void *opaque)
++{
++    DarwinFbState *s = opaque;
++    s->invalidate = true;
++}
++
++static const GraphicHwOps fb_gfx_ops = {
++    .invalidate = fb_invalidate,
++    .gfx_update = fb_update,
++};
++
++/* append one event to the mailbox; the guest tracks seq and reads slots it has not seen */
++static void mailbox_push(DarwinFbState *s, uint8_t kind, uint16_t code, int32_t value)
++{
++    uint32_t slot = s->seq % s->capacity;
++    DarwinFbEvent *ev = (DarwinFbEvent *)(s->mailbox + 16) + slot;
++
++    ev->kind = kind;
++    ev->reserved = 0;
++    ev->code = cpu_to_le16(code);
++    ev->value = cpu_to_le32(value);
++    s->seq++;
++    smp_wmb();
++    *(uint32_t *)(s->mailbox + 8) = cpu_to_le32(s->seq);
++}
++
++static uint16_t button_code(InputButton b)
++{
++    switch (b) {
++    case INPUT_BUTTON_LEFT:   return 0x110;
++    case INPUT_BUTTON_RIGHT:  return 0x111;
++    case INPUT_BUTTON_MIDDLE: return 0x112;
++    case INPUT_BUTTON_SIDE:   return 0x113;
++    case INPUT_BUTTON_EXTRA:  return 0x114;
++    default:                  return 0;
++    }
++}
++
++static void kbd_event(DeviceState *dev, QemuConsole *src, QemuInputEvent *evt)
++{
++    DarwinFbState *s = DARWIN_FB(dev);
++
++    if (evt->type == INPUT_EVENT_KIND_KEY) {
++        mailbox_push(s, EV_KEY, evt->key.key, evt->key.down ? 1 : 0);
++    }
++}
++
++static void ptr_event(DeviceState *dev, QemuConsole *src, QemuInputEvent *evt)
++{
++    DarwinFbState *s = DARWIN_FB(dev);
++
++    switch (evt->type) {
++    case INPUT_EVENT_KIND_ABS:
++        mailbox_push(s, EV_ABS, evt->abs.axis == INPUT_AXIS_X ? 0 : 1, evt->abs.value);
++        break;
++    case INPUT_EVENT_KIND_REL:
++        mailbox_push(s, EV_REL, evt->rel.axis == INPUT_AXIS_X ? 0 : 1, evt->rel.value);
++        break;
++    case INPUT_EVENT_KIND_BTN:
++        if (evt->btn.button == INPUT_BUTTON_WHEEL_UP) {
++            if (evt->btn.down) {
++                mailbox_push(s, EV_WHEEL, 0, 1);
++            }
++        } else if (evt->btn.button == INPUT_BUTTON_WHEEL_DOWN) {
++            if (evt->btn.down) {
++                mailbox_push(s, EV_WHEEL, 0, -1);
++            }
++        } else if (button_code(evt->btn.button)) {
++            mailbox_push(s, EV_BTN, button_code(evt->btn.button), evt->btn.down ? 1 : 0);
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static const QemuInputHandler kbd_handler = {
++    .name  = "darwin-fb keyboard",
++    .mask  = INPUT_EVENT_MASK_KEY,
++    .event = kbd_event,
++};
++
++/* an absolute pointer: the host cursor is the guest cursor, no grab needed */
++static const QemuInputHandler ptr_handler = {
++    .name  = "darwin-fb tablet",
++    .mask  = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
++    .event = ptr_event,
++};
++
++static void fb_realize(DeviceState *dev, Error **errp)
++{
++    DarwinFbState *s = DARWIN_FB(dev);
++    uint64_t size = ROUND_UP((uint64_t)s->stride * s->height, 16 * KiB);
++
++    memory_region_init_ram(&s->vram, OBJECT(dev), "darwin-fb.vram", size, errp);
++    if (*errp) {
++        return;
++    }
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->vram);
++
++    s->mailbox = (uint8_t *)memory_region_get_ram_ptr(&s->vram) + (size_t)s->width * 4;
++    s->capacity = (DARWIN_FB_MAILBOX_BYTES - 16) / sizeof(DarwinFbEvent);
++    memset(s->mailbox, 0, DARWIN_FB_MAILBOX_BYTES);
++    *(uint32_t *)(s->mailbox + 0) = cpu_to_le32(DARWIN_FB_MAILBOX_MAGIC);
++    *(uint32_t *)(s->mailbox + 4) = cpu_to_le32(s->capacity);
++
++    s->con = qemu_graphic_console_create(dev, 0, &fb_gfx_ops, s);
++    qemu_console_resize(s->con, s->width, s->height);
++
++    s->kbd = qemu_input_handler_register(dev, &kbd_handler);
++    qemu_input_handler_activate(s->kbd);
++    s->ptr = qemu_input_handler_register(dev, &ptr_handler);
++    qemu_input_handler_activate(s->ptr);
++    s->invalidate = true;
++}
++
++static const Property fb_props[] = {
++    DEFINE_PROP_UINT32("width",  DarwinFbState, width,  1280),
++    DEFINE_PROP_UINT32("height", DarwinFbState, height, 800),
++    DEFINE_PROP_UINT32("stride", DarwinFbState, stride, 0),
++};
++
++static void fb_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->realize = fb_realize;
++    dc->desc = "darwin machine framebuffer and input mailbox";
++    device_class_set_props(dc, fb_props);
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++}
++
++static const TypeInfo fb_info = {
++    .name          = TYPE_DARWIN_FB,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(DarwinFbState),
++    .class_init    = fb_class_init,
++};
++
++static void fb_register_types(void)
++{
++    type_register_static(&fb_info);
++}
++type_init(fb_register_types)
++
++bool darwin_fb_create(hwaddr base, uint32_t width, uint32_t height, DarwinFbInfo *out)
++{
++    DeviceState *dev;
++    uint32_t stride;
++
++    if (width < 64 || height < 64 || width > 8192 || height > 8192) {
++        return false;
++    }
++    /* 16 byte aligned rows with room after the visible pixels for the mailbox */
++    stride = ROUND_UP(width * 4 + DARWIN_FB_MAILBOX_BYTES, 16);
++
++    dev = qdev_new(TYPE_DARWIN_FB);
++    qdev_prop_set_uint32(dev, "width", width);
++    qdev_prop_set_uint32(dev, "height", height);
++    qdev_prop_set_uint32(dev, "stride", stride);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
++
++    out->base = base;
++    out->width = width;
++    out->height = height;
++    out->stride = stride;
++    return true;
++}
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index ffecedb..0bd647f 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -26,6 +26,7 @@ system_ss.add(when: 'CONFIG_BOCHS_DISPLAY', if_true: files('bochs-display.c'))
+ 
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_fimd.c'))
+ system_ss.add(when: 'CONFIG_FRAMEBUFFER', if_true: files('framebuffer.c'))
++system_ss.add(when: 'CONFIG_FRAMEBUFFER', if_true: files('darwin-fb.c'))
+ 
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_fb.c'))
+ system_ss.add(when: 'CONFIG_SM501', if_true: files('sm501.c'))
+diff --git a/include/hw/display/darwin-fb.h b/include/hw/display/darwin-fb.h
+new file mode 100644
+index 0000000..71cafb0
+--- /dev/null
++++ b/include/hw/display/darwin-fb.h
+@@ -0,0 +1,38 @@
++/*
++ * darwin-fb: a RAM framebuffer for the -M darwin machine, described to XNU through boot_args.Video, plus an input
++ * mailbox in the padding at the end of the first pixel row.
++ *
++ * The guest needs nothing but what it already has: PDArmPlatformExpert publishes a "framebuffer" nub from
++ * boot_args.Video, IOGOPFramebuffer maps rowBytes * height of it for userland, and the mailbox sits in the
++ * rowBytes - width * 4 bytes after the last visible pixel of row 0, so it is inside that mapping.
++ *
++ * Mailbox layout (little endian), at framebuffer + width * 4:
++ *   u32 magic    'PDIN'
++ *   u32 capacity number of event slots
++ *   u32 seq      events written so far; slot (n % capacity) holds event number n
++ *   u32 reserved
++ *   events from byte 16, 8 bytes each: u8 kind, u8 reserved, u16 code, i32 value
++ *     kind 1 key    code = linux key code, value = 1 down / 0 up
++ *     kind 2 button code = linux BTN_* code (0x110 left, 0x111 right, 0x112 middle), value = 1 down / 0 up
++ *     kind 3 abs    code = 0 x / 1 y, value = 0..32767 across the display
++ *     kind 4 rel    code = 0 x / 1 y, value = pixels
++ *     kind 5 wheel  code = 0, value = +1 up / -1 down
++ */
++#ifndef HW_DISPLAY_DARWIN_FB_H
++#define HW_DISPLAY_DARWIN_FB_H
++
++#include "qemu/osdep.h"
++#include "exec/hwaddr.h"
++
++#define DARWIN_FB_MAILBOX_MAGIC  0x4e494450u /* 'PDIN' */
++#define DARWIN_FB_MAILBOX_BYTES  256         /* row padding reserved for the mailbox */
++
++typedef struct DarwinFbInfo {
++    hwaddr   base;
++    uint32_t width, height, stride;
++} DarwinFbInfo;
++
++/* creates and maps the framebuffer at base; width x height, 32 bits per pixel (B G R x). Returns false on bad input. */
++bool darwin_fb_create(hwaddr base, uint32_t width, uint32_t height, DarwinFbInfo *out);
++
++#endif
+diff --git a/include/xnu/boot/xnuboot.h b/include/xnu/boot/xnuboot.h
+index 2c4c01e..0329922 100644
+--- a/include/xnu/boot/xnuboot.h
++++ b/include/xnu/boot/xnuboot.h
+@@ -41,6 +41,10 @@ typedef struct {
+ struct xnu_boot_info {
+     // Arguments to a -M darwin machine
+     char *bootkc, *args, *dtree, *sptm, *txm, *tc, *ramdisk;
++    // -M darwin,fb=WIDTHxHEIGHT: a RAM framebuffer (hw/display/darwin-fb.c) described to XNU in boot_args.Video
++    char *fb;
++    uint64_t fb_base;
++    uint32_t fb_width, fb_height, fb_stride;
+     mmap_file_t bootkc_f, dtree_f, sptm_f, txm_f, tc_f, ramdisk_f;
+ 
+     uint64_t dram_base, dram_size;

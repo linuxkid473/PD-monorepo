@@ -155,4 +155,5 @@ scripts/virt/run-virt.sh       QEMU virt + HVF launcher with serial and QMP sock
 scripts/virt/qemu-console.py   serial shell, screenshots through QMP, quit
 scripts/virt/orbstack-restage.sh   rebuild the image through an OrbStack machine
 scripts/make-m1-root.sh        ramdisk root for the M1 darwin-vm, see M1-DARWIN-VM.md
+scripts/m1/                    the qemu-sptm framebuffer patch, M1 launcher and console
 ```
