@@ -1,0 +1,78 @@
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -1480,7 +1480,12 @@
+     assert_hvf_ok(ret);
+ 
+     pfr = GET_IDREG(&arm_cpu->isar, ID_AA64PFR0);
+-    pfr |= env->gicv3state ? (1 << 24) : 0;
++    /*
++     * env->gicv3state is still NULL here: the vCPU is initialised before
++     * the machine creates the GIC. HVF only supports GICv3, so always
++     * advertise the GICv3 system register interface.
++     */
++    pfr |= (1 << 24);
+     ret = hv_vcpu_set_sys_reg(cpu->accel->fd, HV_SYS_REG_ID_AA64PFR0_EL1, pfr);
+     assert_hvf_ok(ret);
+ 
+--- a/accel/hvf/hvf-all.c
++++ b/accel/hvf/hvf-all.c
+@@ -88,6 +88,35 @@
+                      HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+ }
+ 
++/*
++ * Ranges currently mapped with hv_vm_map(). Newer macOS raises EXC_GUARD
++ * (DEALLOC_GAP) and kills the process when hv_vm_unmap() covers any part
++ * that isn't mapped, e.g. a pflash switching out of ROMD mode. Only
++ * unmap what we mapped. Called under the BQL.
++ */
++typedef struct HVFMappedRange {
++    uint64_t gpa;
++    uint64_t size;
++} HVFMappedRange;
++
++static GArray *hvf_mapped_ranges;
++
++static bool hvf_take_mapped_range(uint64_t gpa, uint64_t size)
++{
++    if (!hvf_mapped_ranges) {
++        return false;
++    }
++    for (guint i = 0; i < hvf_mapped_ranges->len; i++) {
++        HVFMappedRange *r = &g_array_index(hvf_mapped_ranges,
++                                           HVFMappedRange, i);
++        if (r->gpa == gpa && r->size == size) {
++            g_array_remove_index_fast(hvf_mapped_ranges, i);
++            return true;
++        }
++    }
++    return false;
++}
++
+ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
+ {
+     MemoryRegion *area = section->mr;
+@@ -118,6 +147,10 @@
+     }
+ 
+     if (!add) {
++        if (!hvf_take_mapped_range(gpa, size)) {
++            /* Never mapped (or already unmapped): nothing to remove. */
++            return;
++        }
+         trace_hvf_vm_unmap(gpa, size);
+         ret = hv_vm_unmap(gpa, size);
+         assert_hvf_ok(ret);
+@@ -133,6 +166,12 @@
+                      flags & HV_MEMORY_EXEC ?  'X' : '-');
+     ret = hv_vm_map(mem, gpa, size, flags);
+     assert_hvf_ok(ret);
++
++    if (!hvf_mapped_ranges) {
++        hvf_mapped_ranges = g_array_new(false, false, sizeof(HVFMappedRange));
++    }
++    HVFMappedRange nr = { .gpa = gpa, .size = size };
++    g_array_append_val(hvf_mapped_ranges, nr);
+ }
+ 
+ static void hvf_log_start(MemoryListener *listener,

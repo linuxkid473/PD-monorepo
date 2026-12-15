@@ -1,0 +1,32 @@
+diff --git a/hw/arm/darwin.c b/hw/arm/darwin.c
+index 246476d..6769130 100644
+--- a/hw/arm/darwin.c
++++ b/hw/arm/darwin.c
+@@ -222,6 +222,13 @@ static void darwin_init(MachineState *ms) {
+     cpu->has_el2 = true;
+     cpu->has_el3 = false;
+ 
++    // Apple cores have no FEAT_LVA; XNU (DEBUG) asserts ID_AA64MMFR2_EL1.VARange == 0, but 'max' sets it
++    {
++        uint64_t mmfr2 = GET_IDREG(&cpu->isar, ID_AA64MMFR2);
++        mmfr2 &= ~(0xfull << 16); /* ID_AA64MMFR2_EL1.VARange, bits [19:16] */
++        SET_IDREG(&cpu->isar, ID_AA64MMFR2, mmfr2);
++    }
++
+     // Disable CBAR because some MSRs conflict with Apple Si specific ones (see aarch64_a57_initfn)
+     unset_feature(&cpu->env, ARM_FEATURE_CBAR);
+     unset_feature(&cpu->env, ARM_FEATURE_CBAR_RO);
+diff --git a/hw/arm/xnuboot_sptm.c b/hw/arm/xnuboot_sptm.c
+index b96d421..2a38054 100644
+--- a/hw/arm/xnuboot_sptm.c
++++ b/hw/arm/xnuboot_sptm.c
+@@ -454,7 +454,8 @@ static void arm_load_xnu_nosptm(ARMCPU *cpu, MachineState *ms, struct xnu_boot_i
+     // not in the first huge page of DRAM
+     hwaddr tc_base_phys = info->dram_base + DARWIN_HUGE_PAGE_SIZE;
+     hwaddr xnu_load_phys = info->dram_base + XNU_STRIP_VMA(bkc_mi.virtlo);
+-    hwaddr args_base_phys  = info->dram_base + XNU_STRIP_VMA(bkc_mi.virthi);
++    /* A kernel collection whose last segment isn't page-sized (PureDarwin's) must not put boot_args at an unaligned address */
++    hwaddr args_base_phys  = ROUND_NEXT_PAGE(info->dram_base + XNU_STRIP_VMA(bkc_mi.virthi));
+     hwaddr dtree_base_phys = ROUND_NEXT_PAGE(args_base_phys + sizeof(boot_args));
+     hwaddr rd_base_phys = ROUND_NEXT_PAGE(dtree_base_phys + info->dtree_f.len);
+ 
