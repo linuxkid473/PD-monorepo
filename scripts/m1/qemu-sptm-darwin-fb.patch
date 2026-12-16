@@ -268,7 +268,11 @@ index 0000000..8f02c26
 +    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->vram);
 +
 +    s->mailbox = (uint8_t *)memory_region_get_ram_ptr(&s->vram) + (size_t)s->width * 4;
++    /* the guest hard-codes the ring capacity at 28 (see pd-cosmic input.rs) */
 +    s->capacity = (DARWIN_FB_MAILBOX_BYTES - 16) / sizeof(DarwinFbEvent);
++    if (s->capacity > 28) {
++        s->capacity = 28;
++    }
 +    memset(s->mailbox, 0, DARWIN_FB_MAILBOX_BYTES);
 +    *(uint32_t *)(s->mailbox + 0) = cpu_to_le32(DARWIN_FB_MAILBOX_MAGIC);
 +    *(uint32_t *)(s->mailbox + 4) = cpu_to_le32(s->capacity);

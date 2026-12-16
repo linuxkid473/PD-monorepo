@@ -1,0 +1,249 @@
+diff --git a/src/Kernel/Extensions/PDArmPlatformExpert/PDAppleAIC.cpp b/src/Kernel/Extensions/PDArmPlatformExpert/PDAppleAIC.cpp
+index f57de4a2..126aa79c 100644
+--- a/src/Kernel/Extensions/PDArmPlatformExpert/PDAppleAIC.cpp
++++ b/src/Kernel/Extensions/PDArmPlatformExpert/PDAppleAIC.cpp
+@@ -3,6 +3,7 @@
+  * PDAppleAIC - the Apple Interrupt Controller, as an IOInterruptController.
+  */
+ #include "PDAppleAIC.h"
++#include "PDArmCPU.h"
+ #include <IOKit/IOInterruptController.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+@@ -120,16 +121,44 @@ aic_find_registers(IOPhysicalAddress *outPhys, IOByteCount *outSize)
+ 	return true;
+ }
+ 
++unsigned int
++PDAppleAIC_cpuCount(void)
++{
++	IOPhysicalAddress phys = 0;
++	IOByteCount       size = 0;
++	unsigned int      cpus = 0;
++
++	if (!aic_find_registers(&phys, &size)) {
++		return 0;
++	}
++
++	IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
++	    phys, size, kIODirectionOutIn);
++	if (desc == NULL) {
++		return 0;
++	}
++	IOMemoryMap *map = desc->map();
++	desc->release();
++	if (map == NULL) {
++		return 0;
++	}
++
++	volatile uint8_t *base = (volatile uint8_t *)map->getVirtualAddress();
++	cpus = kAICInfoNumCPU(*(volatile uint32_t *)(base + kAICInfo));
++	map->release();
++	return cpus;
++}
++
+ bool
+ PDAppleAIC::initAIC(void)
+ {
+ 	IOPhysicalAddress phys = 0;
+ 	IOByteCount       size = 0;
+ 
+-	if (!aic_find_registers(&phys, &size)) {
++		if (!aic_find_registers(&phys, &size)) {
+ 		return false;
+ 	}
+-
++	
+ 	IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+ 		phys, size, kIODirectionOutIn);
+ 	if (desc == NULL) {
+@@ -142,11 +171,11 @@ PDAppleAIC::initAIC(void)
+ 		return false;
+ 	}
+ 	aic = (volatile uint8_t *)aicMap->getVirtualAddress();
+-
++	
+ 	uint32_t info = read32(kAICInfo);
+ 	numIRQs = kAICInfoNumIRQ(info);
+ 	numCPUs = kAICInfoNumCPU(info);
+-	if (numIRQs == 0) {
++		if (numIRQs == 0) {
+ 		IOLog("PDAppleAIC: controller reports no interrupt sources (info 0x%x)\n", info);
+ 		return false;
+ 	}
+@@ -162,14 +191,14 @@ PDAppleAIC::initAIC(void)
+ 		write32(kAICTargetCPU(i), 1);
+ 	}
+ 
+-	/* Drain anything already latched; reading the event register acknowledges. */
++		/* Drain anything already latched; reading the event register acknowledges. */
+ 	for (uint32_t i = 0; i < numIRQs; i++) {
+ 		if (kAICEventType(read32(kAICEvent)) == kAICEventTypeSpurious) {
+ 			break;
+ 		}
+ 	}
+ 
+-	vectors = (IOInterruptVector *)IOMalloc(numIRQs * sizeof(IOInterruptVector));
++		vectors = (IOInterruptVector *)IOMalloc(numIRQs * sizeof(IOInterruptVector));
+ 	if (vectors == NULL) {
+ 		return false;
+ 	}
+@@ -192,16 +221,17 @@ PDAppleAIC::initAIC(void)
+ 	 * and as the primary controller, which is the fallback for nubs with no
+ 	 * explicit interrupt parent.
+ 	 */
+-	getPlatform()->registerInterruptController(
++		getPlatform()->registerInterruptController(
+ 		(OSSymbol *)gIODTDefaultInterruptController, this);
+-
++	
+ 	/*
+ 	 * Take the CPU's external interrupt. IOCPUInterruptController registered
+ 	 * itself under this name from PDArmCPU::startCommon(); its vector for CPU 0
+ 	 * is what sleh_irq ends up calling.
+ 	 */
+-	IOInterruptController *cpuIC = OSDynamicCast(IOInterruptController,
+-	    getPlatform()->lookUpInterruptController(gPlatformInterruptControllerName));
++	/* Not lookUpInterruptController(): that waits on IOResources matching, which
++	 * runs on the thread that is inside the platform expert start() right now. */
++	IOInterruptController *cpuIC = PDArmCPU::sharedInterruptController();
+ 	if (cpuIC == NULL) {
+ 		IOLog("PDAppleAIC: no CPU interrupt controller to attach to\n");
+ 		return false;
+@@ -295,7 +325,7 @@ PDAppleAIC_init(void)
+ 		return true;
+ 	}
+ 
+-	PDAppleAIC *aic = new PDAppleAIC;
++		PDAppleAIC *aic = new PDAppleAIC;
+ 	if (aic == NULL) {
+ 		return false;
+ 	}
+diff --git a/src/Kernel/Extensions/PDArmPlatformExpert/PDAppleAIC.h b/src/Kernel/Extensions/PDArmPlatformExpert/PDAppleAIC.h
+index 7c30efdf..72f33a5d 100644
+--- a/src/Kernel/Extensions/PDArmPlatformExpert/PDAppleAIC.h
++++ b/src/Kernel/Extensions/PDArmPlatformExpert/PDAppleAIC.h
+@@ -11,4 +11,12 @@
+  */
+ bool PDAppleAIC_init(void);
+ 
++/*
++ * How many processors the AIC can target (its Cap0 field), or 0 when there is
++ * no AIC in the device tree. On a machine that cannot start every CPU the
++ * device tree lists, the platform expert uses this to register only the ones
++ * that can take interrupts.
++ */
++unsigned int PDAppleAIC_cpuCount(void);
++
+ #endif /* _PUREDARWIN_PDAPPLEAIC_H */
+diff --git a/src/Kernel/Extensions/PDArmPlatformExpert/PDArmCPU.cpp b/src/Kernel/Extensions/PDArmPlatformExpert/PDArmCPU.cpp
+index 0857f8b0..52409f3b 100644
+--- a/src/Kernel/Extensions/PDArmPlatformExpert/PDArmCPU.cpp
++++ b/src/Kernel/Extensions/PDArmPlatformExpert/PDArmCPU.cpp
+@@ -31,6 +31,12 @@ PDArmCPU::setCPUCount(unsigned int count)
+ 	gPDCpuCount = (count != 0) ? count : 1;
+ }
+ 
++IOCPUInterruptController *
++PDArmCPU::sharedInterruptController(void)
++{
++	return gPDCpuIC;
++}
++
+ static uint64_t gPDCpuIntEnabled;
+ 
+ static void
+diff --git a/src/Kernel/Extensions/PDArmPlatformExpert/PDArmCPU.h b/src/Kernel/Extensions/PDArmPlatformExpert/PDArmCPU.h
+index 00fead52..e152584c 100644
+--- a/src/Kernel/Extensions/PDArmPlatformExpert/PDArmCPU.h
++++ b/src/Kernel/Extensions/PDArmPlatformExpert/PDArmCPU.h
+@@ -26,6 +26,9 @@ public:
+ 	bool startCommon(void);
+ 	// Set before any CPU is created: sizes the shared interrupt controller
+ 	static void setCPUCount(unsigned int count);
++	// The shared CPU interrupt controller, or NULL before the first CPU exists. Unlike
++	// lookUpInterruptController() this never waits, so it is safe inside a platform start()
++	static IOCPUInterruptController *sharedInterruptController(void);
+ 	// Register this processor with xnu. The boot CPU also finishes its setup
+ 	bool startForCPU(unsigned int cpu, uint32_t phys_id, bool boot);
+ 	// psci system reset, or system off, returns only on failure
+diff --git a/src/Kernel/Extensions/PDArmPlatformExpert/PDArmPlatformExpert.cpp b/src/Kernel/Extensions/PDArmPlatformExpert/PDArmPlatformExpert.cpp
+index 20f3c2b1..1072f6bd 100644
+--- a/src/Kernel/Extensions/PDArmPlatformExpert/PDArmPlatformExpert.cpp
++++ b/src/Kernel/Extensions/PDArmPlatformExpert/PDArmPlatformExpert.cpp
+@@ -48,6 +48,8 @@ public:
+ protected:
+ 	virtual bool initPlatformInterrupts(void);
+ 	virtual void initPlatformInterruptsLate(void);
++	// Upper bound on the CPUs to bring up, when the platform knows one; 0 is no limit
++	virtual unsigned int cpuCountLimit(void);
+ 	virtual const char *platformModelName(void);
+ 	void publishBcm283xFramebuffer(void);
+ 	void startQemuRTC(void);
+@@ -103,6 +105,16 @@ PDArmPlatformExpert::start(IOService *provider)
+ 	{
+ 		const ml_topology_info_t *topo = ml_get_topology_info();
+ 		unsigned int ncpu = (topo != NULL) ? topo->num_cpus : 1;
++		unsigned int limit = cpuCountLimit();
++
++		// The device tree may describe more processors than this machine can start. A
++		// CPU that never starts never takes its interrupt, and the CPU controller's
++		// registerInterrupt() waits for every one of them, so do not count it.
++		if (limit != 0 && limit < ncpu) {
++			IOLog("PDArmPlatformExpert: device tree has %u processor(s), "
++			    "the interrupt controller targets %u\n", ncpu, limit);
++			ncpu = limit;
++		}
+ 
+ 		PDArmCPU::setCPUCount(ncpu);
+ 
+@@ -121,11 +133,11 @@ PDArmPlatformExpert::start(IOService *provider)
+ 	}
+ 	if (bootCPU == NULL) return false;
+ 
+-	initPlatformInterruptsLate();
+-
++		initPlatformInterruptsLate();
++	
+ 	publishBcm283xFramebuffer();
+-	startQemuRTC();
+-
++		startQemuRTC();
++	
+ #if defined(__arm64__)
+ 	pd_perfcontrol_start();
+ 	PDSun60iDVFS_start();
+@@ -647,6 +659,12 @@ PDArmPlatformExpert::initPlatformInterrupts(void)
+ 	return true;
+ }
+ 
++unsigned int
++PDArmPlatformExpert::cpuCountLimit(void)
++{
++	return 0;
++}
++
+ void
+ PDArmPlatformExpert::initPlatformInterruptsLate(void)
+ {
+@@ -693,6 +711,7 @@ class PDAppleARMPlatformExpert : public PDArmPlatformExpert
+ protected:
+ 	bool initPlatformInterrupts(void) APPLE_KEXT_OVERRIDE;
+ 	void initPlatformInterruptsLate(void) APPLE_KEXT_OVERRIDE;
++	unsigned int cpuCountLimit(void) APPLE_KEXT_OVERRIDE;
+ 	const char *platformModelName(void) APPLE_KEXT_OVERRIDE;
+ };
+ 
+@@ -707,6 +726,12 @@ PDAppleARMPlatformExpert::initPlatformInterrupts(void)
+ 	return true;
+ }
+ 
++unsigned int
++PDAppleARMPlatformExpert::cpuCountLimit(void)
++{
++	return PDAppleAIC_cpuCount();
++}
++
+ void
+ PDAppleARMPlatformExpert::initPlatformInterruptsLate(void)
+ {
