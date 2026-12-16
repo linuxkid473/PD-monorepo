@@ -1,0 +1,512 @@
+diff --git a/flake.nix b/flake.nix
+index 023a27ec..3c1b002c 100644
+--- a/flake.nix
++++ b/flake.nix
+@@ -2816,6 +2816,12 @@
+               inherit pkgs lib system xnu-loader;
+               p = allBase;
+               configdPackages = imageExtraPackagesArm64Configd;
++            })
++            # the samsung galaxy j2 pro 2018 (msm8917), booted by lk2nd
++            // lib.optionalAttrs (!isDarwin) (import ./nix/msm8917-j2y18lte.nix {
++              inherit pkgs lib system xnu-loader;
++              p = allBase;
++              shellPackages = [ zshArm64Build libiconvArm64Build toyboxArm64Build ];
+             });
+           allBase = {
+             iovirtiogpu-kext = kextBuilds.IOVirtIOGPU;
+diff --git a/nix/msm8917-j2y18lte.nix b/nix/msm8917-j2y18lte.nix
+new file mode 100644
+index 00000000..22e8f9b4
+--- /dev/null
++++ b/nix/msm8917-j2y18lte.nix
+@@ -0,0 +1,82 @@
++# msm8917-j2y18lte.nix - Samsung Galaxy J2 Pro 2018 (SM-J250, MSM8917): device tree and boot images for lk2nd
++# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
++#
++# same chain as the UZ801 (nix/msm8916-uz801.nix): lk2nd on the stock aboot, then xnu-loader as an arm64 Image,
++# the kernel collection and boot-args in its embedded cpio. The board tree is Linux 6.14 msm8917.dtsi (GPL), read
++# from the kernel.org tarball at build time and never kept in this tree
++{ pkgs, lib, system, xnu-loader, p, shellPackages }:
++
++let
++  src = ../src/Boards/msm8917-j2y18lte;
++  linuxSrc = pkgs.fetchurl {
++    url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.14.tar.xz";
++    hash = "sha256-opS2g+exYbsFF7sy7H7R0up2A9+6utE1Fw7RLQDEdnA=";
++  };
++
++  dtb = pkgs.runCommand "puredarwin-dtb-msm8917-j2y18lte" { nativeBuildInputs = [ pkgs.xz pkgs.dtc pkgs.stdenv.cc ]; } ''
++    mkdir linux
++    tar -xf ${linuxSrc} --strip-components=1 -C linux --wildcards "*/include/dt-bindings" \
++      "*/include/uapi/linux/input-event-codes.h" "*/arch/arm64/boot/dts/qcom/msm8917*" "*/scripts/dtc/include-prefixes"
++    cp ${src}/dt/j2y18lte-puredarwin.dts linux/arch/arm64/boot/dts/qcom/
++    cd linux
++    cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I arch/arm64/boot/dts/qcom \
++      -I scripts/dtc/include-prefixes -I include arch/arm64/boot/dts/qcom/j2y18lte-puredarwin.dts -o ../board.pre
++    cd ..
++    mkdir -p $out
++    dtc -I dts -O dtb -q -o $out/board.dtb board.pre
++  '';
++
++  # root is md0 for a RAM root; none yet means the kernel stops at "no root"
++  bootArgs = extra: "-v debug=0x2000a keepsyms=1 serial=3 wfi=0 -nogzalloc_mode no_interrupt_masked_debug=1 "
++    + "use_contiguous_hint=0 cpus=1 serial_video_mirror=1 " + extra;
++
++  bootImg = name: extraArgs: ramdisk: let
++    initrd = pkgs.runCommand "puredarwin-j2y18lte-initrd.cpio" { nativeBuildInputs = [ pkgs.cpio ]; } ''
++      mkdir -p EFI/BOOT
++      cp ${p.kc-arm64-msm8916}/kernel EFI/BOOT/kernel
++      printf "%s" ${lib.escapeShellArg (bootArgs extraArgs)} > EFI/BOOT/boot-args.txt
++      ${if ramdisk == null then "" else "gzip -9 -n -c ${ramdisk} > ramdisk.img.gz"}
++      find EFI ${if ramdisk == null then "" else "ramdisk.img.gz"} | sort | cpio -o -H newc --quiet --reproducible > $out
++    '';
++    loader = xnu-loader.packages.${system}.kernel-arm64-msm8916.override {
++      # the ram log must sit where this phone's bootloader chain leaves DRAM alone across a warm reset:
++      # 0xa8001000 and up is wiped on the way back to lk2nd, 0xa9000000 survives
++      embeddedInitrd = initrd; ramlog = "0xa9000000"; stageBars = false;
++    };
++  in pkgs.runCommand "puredarwin-${name}" { nativeBuildInputs = [ pkgs.android-tools pkgs.cpio ]; } ''
++    mkdir -p $out
++    gzip -9 -n -c ${loader}/boot/xnu-loader.Image | cat - ${dtb}/board.dtb > Image.gz-dtb
++    rdarg=
++    mkbootimg --kernel Image.gz-dtb $rdarg --base 0x80000000 --kernel_offset 0x80000 \
++      --ramdisk_offset 0x3600000 --tags_offset 0x1e00000 --second_offset 0xf00000 \
++      --pagesize 2048 --cmdline "lk2nd.pass-simplefb=autorefresh,xrgb8888" -o $out/boot.img
++    cp ${loader}/boot/xnu-loader.Image $out/xnu-loader.Image
++  '';
++  prune = [
++    "System/Library/Kernels" "include" "usr/include" "usr/local/include" "pd-guest-headers"
++    "pd-xpc-dev" "lib/pkgconfig" "usr/lib/pkgconfig" "applets.txt" "System/Library/Frameworks/Kernel.framework"
++    "System/Library/Extensions" "usr/share/man"
++    "System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
++    "System/Library/LaunchDaemons/org.puredarwin.dbus.plist"
++    "System/Library/LaunchDaemons/org.puredarwin.wifi-autojoin.plist"
++    "System/Library/LaunchDaemons/org.puredarwin.pdpowerd.plist"
++    "System/Library/LaunchDaemons/org.puredarwin.pdkext.plist"
++    # static archives and headers, the ramdisk has to fit lk2nd's 26 MB slot gzipped
++    "usr/lib/libiconv.a" "usr/lib/libcharset.a" "usr/lib/system/libsystem_kernel.a" "usr/lib/system/libsystem_platform.a"
++    "System/Library/Frameworks/System.framework/Versions/B/PrivateHeaders"
++    "usr/share/zsh" "usr/share/licenses" "System/Library/Frameworks/DriverKit.framework"
++  ];
++  ramRoot = p.ramdisk-arm64-sun50i.override {
++    kc = p.kc-arm64-msm8916;
++    ramdiskMB = 160;
++    extraPackages = shellPackages ++ [ p.ioreg-arm64 ];
++    ramdiskPrune = prune;
++  };
++in
++{
++  bootimg-msm8917-j2y18lte-ram = bootImg "bootimg-msm8917-j2y18lte-ram" "rd=md0 pd_nowdt=1" "${ramRoot}/ramdisk.img";
++  bootimg-msm8917-j2y18lte-ramlog = bootImg "bootimg-msm8917-j2y18lte-ramlog" "rd=md0" "${ramRoot}/ramdisk.img";
++  ramdisk-msm8917-j2y18lte = ramRoot;
++  dtb-msm8917-j2y18lte = dtb;
++  bootimg-msm8917-j2y18lte-noroot = bootImg "bootimg-msm8917-j2y18lte-noroot" "pd_nowdt=1" null;
++}
+diff --git a/src/Boards/msm8917-j2y18lte/dt/j2y18lte-puredarwin.dts b/src/Boards/msm8917-j2y18lte/dt/j2y18lte-puredarwin.dts
+new file mode 100644
+index 00000000..d4b12ef5
+--- /dev/null
++++ b/src/Boards/msm8917-j2y18lte/dt/j2y18lte-puredarwin.dts
+@@ -0,0 +1,31 @@
++// j2y18lte-puredarwin.dts - Samsung Galaxy J2 Pro 2018 (SM-J250, MSM8917) for PureDarwin, booted by lk2nd
++// SPDX-License-Identifier: GPL-2.0-only
++// the SoC tree is Linux 6.14 arch/arm64/boot/dts/qcom/msm8917.dtsi, read at build time and never kept here.
++// lk2nd fills in /memory and the simple-framebuffer node when the boot image cmdline has lk2nd.pass-simplefb
++
++/dts-v1/;
++
++#include <dt-bindings/arm/qcom,ids.h>
++#include "msm8917.dtsi"
++
++/ {
++	model = "Samsung Galaxy J2 Pro 2018 (SM-J250)";
++	compatible = "samsung,j2y18lte", "qcom,msm8917";
++	qcom,msm-id = <QCOM_ID_MSM8917 0>;
++
++	chosen {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++	};
++
++	// the loader reads a simple-framebuffer that sits directly under the root; lk2nd fills this in
++	framebuffer0: framebuffer@90001000 {
++		compatible = "simple-framebuffer";
++		reg = <0x0 0x90001000 0x0 (540 * 960 * 3)>;
++		width = <540>;
++		height = <960>;
++		stride = <(540 * 3)>;
++		format = "r8g8b8";
++	};
++};
+diff --git a/src/Kernel/xnu/iokit/Kernel/IOStartIOKit.cpp b/src/Kernel/xnu/iokit/Kernel/IOStartIOKit.cpp
+index 87b972d7..5e9dca09 100644
+--- a/src/Kernel/xnu/iokit/Kernel/IOStartIOKit.cpp
++++ b/src/Kernel/xnu/iokit/Kernel/IOStartIOKit.cpp
+@@ -26,6 +26,11 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#if defined(SUN50I)
++extern "C" void pd_trace(unsigned int id);
++#else
++#define pd_trace(x) ((void)0)
++#endif
+ #include <libkern/c++/OSUnserialize.h>
+ #include <libkern/c++/OSKext.h>
+ #include <libkern/section_keywords.h>
+@@ -111,31 +116,43 @@ iokit_post_constructor_init(void)
+ 	IORegistryEntry *           root;
+ 	OSObject *                  obj;
+ 
++	pd_trace(0x200 + 20);
+ 	printf("PD-IOK 20 IOCPUInitialize\n");
+ 	IOCPUInitialize();
++	pd_trace(0x200 + 21);
+ 	printf("PD-IOK 21 IOPlatformActionsInitialize\n");
+ 	IOPlatformActionsInitialize();
++	pd_trace(0x200 + 22);
+ 	printf("PD-IOK 22 IORegistryEntry::initialize\n");
+ 	root = IORegistryEntry::initialize();
+ 	assert( root );
++	pd_trace(0x200 + 23);
+ 	printf("PD-IOK 23 IOService::initialize\n");
+ 	IOService::initialize();
++	pd_trace(0x200 + 24);
+ 	printf("PD-IOK 24 IOCatalogue::initialize\n");
+ 	IOCatalogue::initialize();
++	pd_trace(0x200 + 25);
+ 	printf("PD-IOK 25 IOStatistics::initialize\n");
+ 	IOStatistics::initialize();
++	pd_trace(0x200 + 26);
+ 	printf("PD-IOK 26 OSKext::initialize\n");
+ 	OSKext::initialize();
++	pd_trace(0x200 + 27);
+ 	printf("PD-IOK 27 IOUserClient::initialize\n");
+ 	IOUserClient::initialize();
++	pd_trace(0x200 + 28);
+ 	printf("PD-IOK 28 IOMemoryDescriptor::initialize\n");
+ 	IOMemoryDescriptor::initialize();
++	pd_trace(0x200 + 29);
+ 	printf("PD-IOK 29 IORootParent::initialize\n");
+ 	IORootParent::initialize();
++	pd_trace(0x200 + 30);
+ 	printf("PD-IOK 30 IOReporter::initialize\n");
+ 	IOReporter::initialize();
+ 
+ 	// Initializes IOPMinformeeList class-wide shared lock
++	pd_trace(0x200 + 31);
+ 	printf("PD-IOK 31 IOPMinformeeList lock\n");
+ 	IOPMinformeeList::getSharedRecursiveLock();
+ 
+@@ -170,35 +187,43 @@ InitIOKit(void *dtTop)
+ 	// of iokit basic service initialisation, or better we have IOLib stuff
+ 	// initialise as basic OS services.
+ 	//
++	pd_trace(0x200 + 10);
+ 	printf("PD-IOK 10 IOLibInit\n");
+ 	IOLibInit();
++	pd_trace(0x200 + 11);
+ 	printf("PD-IOK 11 OSlibkernInit\n");
+ 	OSlibkernInit();
++	pd_trace(0x200 + 12);
+ 	printf("PD-IOK 12 IOMachPortInitialize\n");
+ 	IOMachPortInitialize();
+ 
+ 	gIOProgressBackbufferKey  = OSSymbol::withCStringNoCopy(kIOProgressBackbufferKey);
+ 	gIORemoveOnReadProperties = OSSet::withObjects((const OSObject **) &gIOProgressBackbufferKey, 1);
+ 
++	pd_trace(0x200 + 13);
+ 	printf("PD-IOK 13 interruptAccountingInit\n");
+ 	interruptAccountingInit();
+ 
++	pd_trace(0x200 + 14);
+ 	printf("PD-IOK 14 new IOPlatformExpertDevice\n");
+ 	gRootNub = new IOPlatformExpertDevice;
+ 	if (__improbable(gRootNub == NULL)) {
+ 		panic("Failed to allocate IOKit root nub");
+ 	}
++	pd_trace(0x200 + 15);
+ 	printf("PD-IOK 15 gRootNub->init\n");
+ 	bool ok = gRootNub->init(dtTop);
+ 	if (__improbable(!ok)) {
+ 		panic("Failed to initialize IOKit root nub");
+ 	}
++	pd_trace(0x200 + 16);
+ 	printf("PD-IOK 16 attach\n");
+ 	gRootNub->attach(NULL);
+ 
+ 	/* If the bootstrap segment set up a function to record startup
+ 	 * extensions, call it now.
+ 	 */
++	pd_trace(0x200 + 17);
+ 	printf("PD-IOK 17 record_startup_extensions\n");
+ 	if (record_startup_extensions_function) {
+ 		record_startup_extensions_function();
+diff --git a/src/Kernel/xnu/osfmk/arm64/sleh.c b/src/Kernel/xnu/osfmk/arm64/sleh.c
+index 664a7e77..437fd46a 100644
+--- a/src/Kernel/xnu/osfmk/arm64/sleh.c
++++ b/src/Kernel/xnu/osfmk/arm64/sleh.c
+@@ -824,6 +824,14 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ #endif /* CONFIG_XNUPOST */
+ 
+ 	ASSERT_CONTEXT_SANITY(context);
++#if defined(SUN50I)
++	{
++		extern void pd_trace(uint32_t id);
++		pd_trace(0xE0000000u | ((uint32_t)class << 16) | ((uint32_t)esr & 0xffffu));
++		pd_trace(0xF0000000u | ((uint32_t)far & 0x0fffffffu));
++		pd_trace(0xF8000000u | ((uint32_t)get_saved_state_pc(state) & 0x07ffffffu));
++	}
++#endif
+ 
+ 	task_vtimer_check(thread);
+ 
+@@ -3846,6 +3854,8 @@ static uint32_t pd_sun50i_timer_intid = SUN50I_TIMER_PPI_VIRT;
+ #define PD_WDT_BITE_SECS    16u
+ static vm_offset_t pd_sun50i_wdt;
+ static uint32_t pd_sun50i_wdt_bark_intid = GIC_SPURIOUS_IRQ;
++// pd_nowdt=1 leaves the watchdog off: an idle kernel with no timer deadline pets nothing
++static TUNABLE(bool, pd_nowdt, "pd_nowdt", false);
+ 
+ // bring-up on a board whose only console is read after a reset: pd_panic_after=<s> panics
+ // that long after boot, so a healthy kernel's log comes back too
+@@ -3856,10 +3866,32 @@ static TUNABLE(bool, pd_tick, "pd_tick", false);
+ static uint64_t pd_panic_after_deadline;
+ static bool pd_panic_after_fired;
+ 
++void pd_gic_diag(void);
++void
++pd_gic_diag(void)
++{
++	if (pd_sun50i_gicd && pd_sun50i_gicc) {
++		volatile uint32_t *d = (volatile uint32_t *)pd_sun50i_gicd;
++		volatile uint32_t *c = (volatile uint32_t *)pd_sun50i_gicc;
++		printf("PD-GIC-DIAG ctlr d 0x%x c 0x%x pmr 0x%x hppir 0x%x pend %08x %08x %08x %08x act %08x %08x %08x en %08x %08x %08x grp %08x %08x\n",
++		    d[0], c[0], c[SUN50I_GICC_PMR / 4], c[0x18 / 4],
++		    d[0x200 / 4], d[0x204 / 4], d[0x208 / 4], d[0x20c / 4],
++		    d[0x300 / 4], d[0x304 / 4], d[0x308 / 4],
++		    d[0x100 / 4], d[0x104 / 4], d[0x108 / 4], d[0x80 / 4], d[0x84 / 4]);
++	}
++}
++
+ void pd_sun50i_wdt_pet(void);
+ void
+ pd_sun50i_wdt_pet(void)
+ {
++	extern void pd_trace(uint32_t id);
++	static uint64_t last;
++	uint64_t now = __builtin_arm_rsr64("CNTPCT_EL0");
++	if (now - last > 384000) {          // 20 ms of the 19.2 MHz counter
++		last = now;
++		pd_trace(0x900);
++	}
+ 	if (pd_sun50i_wdt) {
+ 		*(volatile uint32_t *)(pd_sun50i_wdt + PD_WDT_RST) = 1;
+ 	}
+@@ -3914,6 +3946,10 @@ pd_sun50i_wdt_startup(volatile uint32_t *d)
+ 	volatile uint32_t *w = (volatile uint32_t *)pd_sun50i_wdt;
+ 	w[PD_WDT_EN / 4] = 0;
+ 	w[PD_WDT_RST / 4] = 1;
++	if (pd_nowdt) {
++		pd_sun50i_wdt = 0;
++		return;
++	}
+ 	w[PD_WDT_BARK_TIME / 4] = PD_WDT_BARK_SECS * PD_WDT_TICKS_PER_SEC;
+ 	w[PD_WDT_BITE_TIME / 4] = PD_WDT_BITE_SECS * PD_WDT_TICKS_PER_SEC;
+ 	if (pd_sun50i_wdt_bark_intid != GIC_SPURIOUS_IRQ) {
+@@ -3986,6 +4022,9 @@ pd_gic_current_spi(void)
+ void
+ sleh_irq(arm_saved_state_t *state)
+ {
++#if defined(SUN50I)
++	{ extern void pd_trace(uint32_t id); pd_trace(0xC0000001u); }
++#endif
+ 	cpu_data_t * cdp __unused             = getCpuDatap();
+ #if HAS_GICV3_FIQ
+ 	uint64_t spi_iar = 0;
+@@ -4216,6 +4255,9 @@ pd_gic_eoi0(uint64_t iar)
+ void
+ sleh_fiq(arm_saved_state_t *state)
+ {
++#if defined(SUN50I)
++	{ extern void pd_trace(uint32_t id); pd_trace(0xC0000002u); }
++#endif
+ 	unsigned int type   = DBG_INTR_TYPE_UNKNOWN;
+ #if HAS_GICV3_FIQ
+ 	// The GIC is the only Group 0 source here, so acknowledge first and classify from the INTID:
+diff --git a/src/Kernel/xnu/osfmk/console/video_console.c b/src/Kernel/xnu/osfmk/console/video_console.c
+index a2a3763e..980eb71b 100644
+--- a/src/Kernel/xnu/osfmk/console/video_console.c
++++ b/src/Kernel/xnu/osfmk/console/video_console.c
+@@ -3101,6 +3101,7 @@ void
+ vcattach(void)
+ {
+ 	vm_initialized = TRUE;
++	printf("PD-VC 0 vcattach gc_graphics_boot %d gc_acquired %d msg_bufx %ld\n", (int)gc_graphics_boot, (int)gc_acquired, (long)msgbufp->msg_bufx);
+ 
+ #if defined(CONFIG_VC_PROGRESS_METER_SUPPORT)
+ 	const boot_args * bootargs  = (typeof(bootargs))PE_state.bootArgs;
+@@ -3127,13 +3128,19 @@ vcattach(void)
+ 	if (gc_graphics_boot == FALSE) {
+ 		long index;
+ 
++		printf("PD-VC 1\n");
+ 		if (gc_acquired) {
+ 			initialize_screen(NULL, kPEReleaseScreen);
+ 		}
++		printf("PD-VC 2\n");
+ 
+ 		initialize_screen(NULL, kPEAcquireScreen);
++		printf("PD-VC 3 depth %d\n", (int)vinfo.v_depth);
+ 
+-		for (index = 0; index < msgbufp->msg_bufx; index++) {
++		// no framebuffer (depth 0): the replay below only feeds a video console, and on a serial-only board
++		// it walked the message buffer into a hang (msm8917), so skip it
++		long pd_replay_end = (vinfo.v_depth == 0) ? 0 : (long)msgbufp->msg_bufx;
++		for (index = 0; index < pd_replay_end; index++) {
+ 			if (msgbufp->msg_bufc[index] == '\0') {
+ 				continue;
+ 			}
+diff --git a/src/Kernel/xnu/osfmk/kern/debug.c b/src/Kernel/xnu/osfmk/kern/debug.c
+index f57d075b..b61ca1fd 100644
+--- a/src/Kernel/xnu/osfmk/kern/debug.c
++++ b/src/Kernel/xnu/osfmk/kern/debug.c
+@@ -750,6 +750,23 @@ DebuggerTrapWithState(debugger_op db_op, const char *db_message, const char *db_
+ 	}
+ #endif
+ 
++#if defined(SUN50I) && defined(__arm64__)
++	{
++		// bring-up (msm8917): the console is gone by the time the kernel panics, so the text goes to the ram log page
++		extern void pd_panic_text(const char *s);
++		char pdbuf[400];
++		pdbuf[0] = 0;
++		if (db_panic_str != NULL && db_panic_args != NULL) {
++			va_list pdcp;
++			va_copy(pdcp, *db_panic_args);
++			vsnprintf(pdbuf, sizeof(pdbuf), db_panic_str, pdcp);
++			va_end(pdcp);
++		} else if (db_message != NULL) {
++			snprintf(pdbuf, sizeof(pdbuf), "%s", db_message);
++		}
++		pd_panic_text(pdbuf);
++	}
++#endif
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 	DebuggerSaveState(db_op, db_message, db_panic_str, db_panic_args,
+ 	    db_panic_options, db_panic_data_ptr,
+diff --git a/src/Kernel/xnu/osfmk/kern/startup.c b/src/Kernel/xnu/osfmk/kern/startup.c
+index 48c9022d..89022f24 100644
+--- a/src/Kernel/xnu/osfmk/kern/startup.c
++++ b/src/Kernel/xnu/osfmk/kern/startup.c
+@@ -227,6 +227,13 @@ pd_ro_walk(vm_offset_t va)
+ 	uint64_t table = ttbr1 & 0x0000fffffffff000ULL;
+ 	printf("PD-WALK va 0x%lx sctlr 0x%llx tcr 0x%llx ttbr1 0x%llx\n", (unsigned long)va,
+ 	    sctlr, tcr, ttbr1);
++	printf("PD-DIAG daif 0x%llx el %llx esr 0x%llx far 0x%llx elr 0x%llx cntv_ctl 0x%llx cntp_ctl 0x%llx cntpct 0x%llx cntvct 0x%llx\n",
++	    __builtin_arm_rsr64("DAIF"), __builtin_arm_rsr64("CurrentEL") >> 2,
++	    __builtin_arm_rsr64("ESR_EL1"), __builtin_arm_rsr64("FAR_EL1"), __builtin_arm_rsr64("ELR_EL1"),
++	    __builtin_arm_rsr64("CNTV_CTL_EL0"), __builtin_arm_rsr64("CNTP_CTL_EL0"),
++	    __builtin_arm_rsr64("CNTPCT_EL0"), __builtin_arm_rsr64("CNTVCT_EL0"));
++	extern void pd_gic_diag(void);
++	pd_gic_diag();
+ 	for (; level <= 3; level++) {
+ 		unsigned shift = 39 - 9 * level;
+ 		uint64_t idx = ((uint64_t)va >> shift) & 0x1ff;
+@@ -241,7 +248,9 @@ pd_ro_walk(vm_offset_t va)
+ 		table = desc & 0x0000fffffffff000ULL;
+ 	}
+ }
++extern void pd_trace(uint32_t id);
+ #define PD_RO_PROBE(n) do { \
++	pd_trace(0x100 + (n)); \
+ 	printf("PD-RO %d\n", (n)); \
+ 	pd_ro_walk((vm_offset_t)&startup_phase); \
+ 	*(volatile startup_subsystem_id_t *)&startup_phase = startup_phase; \
+@@ -525,6 +534,14 @@ kernel_startup_initialize_upto(startup_subsystem_id_t upto)
+ #endif /* __BUILDING_XNU_LIB_UNITTEST__ */
+ 		startup_phase = cur->subsystem - 1;
+ 		kernel_startup_log(cur->subsystem);
++#if defined(SUN50I) && defined(__arm64__)
++		// bring-up (msm8917): the startup function about to run, as its low address bits, so a stall can be named
++		{
++			extern void pd_trace(uint32_t id);
++			pd_trace(0x1000 + (uint32_t)cur->subsystem);
++			pd_trace(0xA0000000u | ((uint32_t)(uintptr_t)cur->func & 0x0fffffffu));
++		}
++#endif
+ 		cur->func(cur->arg);
+ 		startup_entry_cur = ++cur;
+ 	}
+diff --git a/src/Kernel/xnu/pexpert/arm/pe_serial.c b/src/Kernel/xnu/pexpert/arm/pe_serial.c
+index f7b9616b..ae507f5f 100644
+--- a/src/Kernel/xnu/pexpert/arm/pe_serial.c
++++ b/src/Kernel/xnu/pexpert/arm/pe_serial.c
+@@ -975,6 +975,9 @@ pd_ramlog_transmit_data(uint8_t c)
+ 		volatile uint8_t *data = (volatile uint8_t *)h + PD_RAMLOG_HEADER;
+ 		data[head % (PD_RAMLOG_COPY_SIZE - PD_RAMLOG_HEADER)] = c;
+ 		h[1] = head + 1;
++		// the ring must outlive a warm reset: clean both lines to DRAM whatever the mapping's attribute
++		__asm__ volatile ("dc civac, %0" :: "r"(&data[head % (PD_RAMLOG_COPY_SIZE - PD_RAMLOG_HEADER)]) : "memory");
++		__asm__ volatile ("dc civac, %0" :: "r"(h) : "memory");
+ 	}
+ 	__builtin_arm_dsb(DSB_SY);
+ 	if (locked) {
+@@ -1036,10 +1039,54 @@ pd_ramlog_setup(const DeviceTreeNode *const devicetree_node)
+ 	assert(reg->block_size >= PD_RAMLOG_COPIES * PD_RAMLOG_COPY_SIZE);
+ 
+ 	const vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();
+-	pd_ramlog_base = ml_io_map(soc_base_phys + reg->block_offset, PD_RAMLOG_COPIES * PD_RAMLOG_COPY_SIZE);
++	pd_ramlog_base = ml_io_map(soc_base_phys + reg->block_offset, PD_RAMLOG_COPIES * PD_RAMLOG_COPY_SIZE + PD_RAMLOG_COPIES * 0x1000);
+ 	register_serial_functions(&pd_ramlog_serial_functions);
+ }
+ 
++// a trace that needs no console: (id, CNTPCT) pairs in the last mark page of the ring, written straight to DRAM,
++// so a stall can be placed even when printing has stopped
++// the text of a panic or Debugger() call, into the ring's sixth mark page ("PPAN", length, text), for a board whose
++// console stops printing before the kernel stops running
++void pd_panic_text(const char *s);
++void
++pd_panic_text(const char *s)
++{
++	if (pd_ramlog_base == 0 || s == NULL) {
++		return;
++	}
++	volatile char *p = (volatile char *)(pd_ramlog_base + PD_RAMLOG_COPIES * PD_RAMLOG_COPY_SIZE + 6 * 0x1000);
++	uint32_t n = 0;
++	while (s[n] != 0 && n < 4000) {
++		p[8 + n] = s[n];
++		n++;
++	}
++	*(volatile uint32_t *)(p + 4) = n;
++	*(volatile uint32_t *)p = 0x4e415050;
++	for (uint32_t o = 0; o < n + 8; o += 64) {
++		__asm__ volatile ("dc civac, %0" :: "r"(p + o) : "memory");
++	}
++	__builtin_arm_dsb(DSB_SY);
++}
++
++void pd_trace(uint32_t id);
++void
++pd_trace(uint32_t id)
++{
++	if (pd_ramlog_base == 0) {
++		return;
++	}
++	volatile uint32_t *t = (volatile uint32_t *)(pd_ramlog_base + PD_RAMLOG_COPIES * PD_RAMLOG_COPY_SIZE + 7 * 0x1000);
++	uint32_t n = t[1];                      // total entries so far
++	uint32_t slot = 2 + (n % 500) * 2;
++	t[0] = 0x43525450;                      // "PTRC"
++	t[slot] = id;
++	t[slot + 1] = (uint32_t)__builtin_arm_rsr64("CNTPCT_EL0");
++	t[1] = n + 1;
++	__asm__ volatile ("dc civac, %0" :: "r"(&t[slot]) : "memory");
++	__asm__ volatile ("dc civac, %0" :: "r"(t) : "memory");
++	__builtin_arm_dsb(DSB_SY);
++}
++
+ #endif // PD_RAMLOG_UART
+ 
+ #ifdef PD_GENI_UART
