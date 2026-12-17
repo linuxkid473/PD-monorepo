@@ -1,0 +1,9 @@
+.DS_Store
+
+# firmware images, kernels and other build binaries (rebuildable)
+*.img
+*.fd
+*.bin
+*.macho
+*.kc
+*.ext4
