@@ -4,7 +4,6 @@ One repository for all of my PureDarwin (PD) work. Each project lives on its own
 
 | Branch | What it is |
 | --- | --- |
-| `PD-m1` | Workspace files for the M1 work (`CLAUDE.md`, `.gitignore`) |
 | `PD-j2pro` | PureDarwin on the Samsung Galaxy J2 Pro 2018 (MSM8917), from the phone's eMMC |
 | `PD-boot-test` | m1n1 test build and ESP install/restore scripts for the MacBook Pro 14" M2 Pro (t6020) |
 | `PD-qemu` | QEMU 11.1.3 HVF and SPTM patches, device-tree fixup and run script for PD on M1 |
